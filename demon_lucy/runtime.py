@@ -16,6 +16,7 @@ from demon_lucy.migrations import MIGRATIONS, Migration
 from demon_lucy.modules.abstract_module import AbstractModule
 from demon_lucy.modules.ai import Ai
 from demon_lucy.modules.alias import Alias
+from demon_lucy.modules.ask import Ask
 from demon_lucy.modules.banner import Banner
 from demon_lucy.modules.dropdir import DropDir
 from demon_lucy.modules.email import Email
@@ -49,6 +50,7 @@ MODULE_CLASSES: list[type[AbstractModule]] = [
     Email,
     Formatter,
     Ai,
+    Ask,
     Graph,
     Include,
     Archive,

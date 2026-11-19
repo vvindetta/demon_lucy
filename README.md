@@ -93,6 +93,7 @@ See [CHEATSHEET.md](CHEATSHEET.md) for all `--args`.
 - `kdeconnect_sync`: sends note changes to your phone via KDE Connect.
 - `voice`: transcribes speech into notes using offline Vosk or online speech providers.
 - `ai`: uses a local agent to edit the current note based on an inline prompt.
+- `ask`: checks questions on the web.
 - `email`: reads email as notes, sends drafts, and manages messages by moving files.
 
 See [CHEATSHEET.md](CHEATSHEET.md) for all arguments.

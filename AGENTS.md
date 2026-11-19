@@ -36,6 +36,8 @@ watchdog file events.
 - `demon_lucy/lib/args/aliases.py`: shared command-alias validation for expansion
   and recognizing literal command bodies before note arguments are interpreted.
 - `demon_lucy/lib/ascii_art.py`: reusable Demon Lucy ASCII art.
+- `demon_lucy/lib/agent_cli.py`: isolated, structured web research through local
+  Codex/Claude CLIs, tool restrictions, response envelopes and process timeouts.
 - `demon_lucy/lib/path.py`: path normalization, safe `path_is_inside`
   containment checks, parent marker lookup, Git repo discovery, and `.git`
   file/directory support.
@@ -111,6 +113,10 @@ watchdog file events.
 - `modules/ai/`: isolated local Codex edits for the current note;
   Codex receives only the command file snapshot and prompt, then Lucy validates
   and writes the result.
+- `modules/ask/`: CLI-only, single-pass web checks of pending `- question` items.
+  `module.py` saves each confirmed answer and marks its item `+`; `questions.py`
+  parses protected regions and inserts answers; `research.py` owns the prompt
+  and validated result. No worker, polling or file-event handlers.
 - `modules/graph/`: dynamic text/Markdown graph blocks for word/regex frequency.
   `__init__.py` owns command-to-block conversion; `params.py` owns the main
   recursive Graph template and shared command/block normalization;
