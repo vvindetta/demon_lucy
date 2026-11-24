@@ -88,10 +88,7 @@ def action_rules(ctx: Context) -> list[DropDirAction]:
 
 def init_action_rules(ctx: Context, system: System) -> list[DropDirAction]:
     path = Path(ctx.path)
-    if path.name == "init.md" or ctx.event is None or ctx.event.is_directory:
-        return []
-    directory = canonical_path(str(path.parent))
-    if canonical_path(os.path.dirname(ctx.event.src_path)) == directory:
+    if path.name == "init.md":
         return []
     init_path = path.parent / "init.md"
     if not init_path.is_file():
@@ -103,6 +100,7 @@ def init_action_rules(ctx: Context, system: System) -> list[DropDirAction]:
         return []
 
     rules: list[DropDirAction] = []
+    directory = canonical_path(str(path.parent))
     for action_text in init_arg.value:
         rule = parse_action(action_text, directory)
         if rule is None:

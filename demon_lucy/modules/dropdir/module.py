@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import replace
 
@@ -53,6 +54,19 @@ class DropDir(AbstractModule):
     template = DROPDIR_TEMPLATE
 
     def moved(self, ctx: Context, system: System) -> ModuleResult | None:
+        event = ctx.event
+        if (
+            event is None
+            or event.is_directory
+            or not event.src_path
+            or not event.dest_path
+        ):
+            return None
+        src_dir = os.path.dirname(os.fsdecode(event.src_path))
+        dest_dir = os.path.dirname(os.fsdecode(event.dest_path))
+        if canonical_path(src_dir) == canonical_path(dest_dir):
+            return None
+
         actions = [*action_rules(ctx), *init_action_rules(ctx, system)]
         if not actions:
             return None

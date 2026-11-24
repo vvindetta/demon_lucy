@@ -358,6 +358,27 @@ def test_sys_ignore_paths_blocks_real_modules_and_side_effects(tmp_path: Path):
     assert not (repo / "daily.md").exists()
 
 
+def test_dropdir_preserves_atomic_editor_save(tmp_path: Path):
+    drop_dir = tmp_path / "drop"
+    drop_dir.mkdir()
+    note = drop_dir / "note.md"
+    note.write_text("old text\n", encoding="utf-8")
+    temporary = drop_dir / ".note.tmp"
+    temporary.write_text("- updated task\n", encoding="utf-8")
+    temporary.replace(note)
+
+    manager = _manager(
+        tmp_path,
+        [DropDir(), Formatter()],
+        extra=("--dropdir-action", "--formatter-todo", str(drop_dir)),
+    )
+    changes = manager.run(str(note), FileMovedEvent(str(temporary), str(note)))
+
+    assert note.read_text(encoding="utf-8") == "- updated task\n"
+    assert not temporary.exists()
+    assert changes is None
+
+
 def test_dropdir_moves_file_back_and_archives_with_absolute_pair(tmp_path: Path):
     repo = _make_repo(tmp_path)
     source = repo / "-> now.md"
