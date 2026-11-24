@@ -1,4 +1,5 @@
 import os
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 
@@ -57,6 +58,32 @@ def test_initialize_is_private_idempotent_and_has_no_separate_runners(tmp_path):
     assert "--sys-ignore-paths " + str(root) in welcome
     assert "Move a draft into `Sent/`" in welcome
     assert "Restart your existing Lucy daemon" in welcome
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_git_add_excludes_entire_mail_account(tmp_path, legacy):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    root = tmp_path / "My Mail"
+    if legacy:
+        root.mkdir()
+        (root / ".gitignore").write_text(".email/\n")
+    initialize(str(root), _args())
+    for name in ("Inbox/message.md", "Drafts/unfinished.md", "Sent/sent.md"):
+        (root / name).write_text("mail\n")
+    (tmp_path / "note.md").write_text("ordinary note\n")
+
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=tmp_path)
+    assert tracked == b"note.md\0"
+
+
+def test_initialize_preserves_custom_gitignore(tmp_path):
+    root = tmp_path / "Mail"
+    root.mkdir()
+    custom = b".email/\n# My rules\n*.bak\n"
+    (root / ".gitignore").write_bytes(custom)
+    initialize(str(root), _args())
+    assert (root / ".gitignore").read_bytes() == custom
 
 
 def test_repairs_missing_config_from_saved_account_not_cli_defaults(tmp_path):

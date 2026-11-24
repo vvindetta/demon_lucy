@@ -14,14 +14,21 @@ from demon_lucy.modules.email.config import (
     account_from_args,
 )
 from demon_lucy.modules.email.documents import LITERAL_MARKER
-from demon_lucy.modules.email.files import locked_file, safe_path, write_text_if_missing
+from demon_lucy.modules.email.files import (
+    locked_file,
+    read_bytes_no_follow,
+    safe_path,
+    write_text_if_missing,
+)
 from demon_lucy.modules.email.models import CredentialProvider
 from demon_lucy.modules.email.layout import REFRESH_TEXT, upgrade_layout
 from demon_lucy.modules.email.storage import MailStore
 
+ACCOUNT_GITIGNORE = "*\n"
 # Former generated files are recognized only for migration.
 WATCHER_FILE = ".email/.watcher.conf"
 CREDENTIALS_FILE = ".email/.credentials.env"
+_LEGACY_GITIGNORE = b".email/\n"
 FOLDERS = (
     "Inbox",
     "Drafts",
@@ -101,6 +108,8 @@ Lucy to fetch immediately; it returns automatically.
 
 Raw messages, attachments, delivery journals and recovered local edits are stored
 in `.email/`. Recovery copies are in `.email/recovery/`.
+The account's default `.gitignore` covers every file in this directory. Git
+continues to track files already in its index.
 
 ## Delivery recovery
 
@@ -128,7 +137,7 @@ def repair_layout(store: MailStore, args: ParsedArgs) -> None:
     if saved is None or saved["text"] != text:
         store.put("layout", "account", {"text": text})
     for relative, text in {
-        ".gitignore": ".email/\n",
+        ".gitignore": ACCOUNT_GITIGNORE,
         ".email/.gitignore": "*\n",
         "refresh.md": REFRESH_TEXT,
         "welcome.md": welcome_text(store.root),
@@ -144,7 +153,19 @@ def initialize(root: str, args: ParsedArgs, *, event_id: str = "") -> dict[str, 
     root = os.path.abspath(os.path.expanduser(root))
     _account_text(args)  # Validate settings before creating files.
     os.makedirs(safe_path(root, ".email"), mode=0o700, exist_ok=True)
+    # Publish the ignore rule before the lock, database or first draft exists.
+    ignore_path = safe_path(root, ".gitignore")
+    created_ignore = write_text_if_missing(ignore_path, ACCOUNT_GITIGNORE)
     with locked_file(safe_path(root, ".email/.lock")), MailStore(root) as store:
+        legacy_max_bytes = len(_LEGACY_GITIGNORE) + 1  # Allow CRLF.
+        if created_ignore:
+            store.changed[ignore_path] = 1
+        elif os.stat(ignore_path, follow_symlinks=False).st_size <= legacy_max_bytes:
+            previous = read_bytes_no_follow(ignore_path, legacy_max_bytes)
+            if previous.replace(b"\r\n", b"\n") == _LEGACY_GITIGNORE:
+                store.write_text(
+                    ".gitignore", ACCOUNT_GITIGNORE, expected=previous.decode("ascii")
+                )
         upgrade_layout(store, event_id=event_id)
         repair_layout(store, args)
         return dict(store.changed)
