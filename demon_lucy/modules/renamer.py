@@ -1,3 +1,4 @@
+import logging
 import os
 from dataclasses import replace
 from datetime import datetime
@@ -5,12 +6,17 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 from demon_lucy.lib.args.models import KnownArg, Template
+from demon_lucy.lib.logfmt import log_record
+from demon_lucy.lib.notifications import safe_notify
+from demon_lucy.lib.path import sibling_file_path
 from demon_lucy.modules.abstract_module import (
     AbstractModule,
     Context,
     ModuleResult,
     System,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class Renamer(AbstractModule):
@@ -22,7 +28,7 @@ class Renamer(AbstractModule):
             name="rename",
             value_type=str,
             default=None,
-            description="Rename the current note. Usage: --rename <filename>. Example: --rename daily.md.",
+            description="Rename the current note in the same folder. Usage: --rename <filename>. Example: --rename daily.md.",
         ),
         KnownArg(
             name="rename-auto",
@@ -102,18 +108,14 @@ class Renamer(AbstractModule):
         path: str,
         new_name: str | None,
     ) -> tuple[str, dict[str, int]] | None:
-        if not new_name:
-            return None
-        new_name = new_name.strip()
-        if not new_name:
+        if new_name is None:
             return None
 
         old_path = path
         if os.path.isdir(old_path):
             return None
 
-        dir_path = os.path.dirname(old_path)
-        new_path = os.path.abspath(os.path.join(dir_path, new_name))
+        new_path = str(sibling_file_path(old_path, new_name.strip()))
 
         if old_path == new_path:
             return None
@@ -171,12 +173,25 @@ class Renamer(AbstractModule):
                 continue
         return None
 
-    def created(self, ctx: Context, system: System) -> ModuleResult | None:
-        renamed = self._apply_manual(
-            path=ctx.path,
-            new_name=ctx.args.require("rename").value,
-        )
-        if renamed is None:
+    def _apply(self, ctx: Context, *, on_create: bool = False) -> ModuleResult | None:
+        try:
+            renamed = self._apply_manual(
+                path=ctx.path,
+                new_name=ctx.args.require("rename").value,
+            )
+        except ValueError as exc:
+            logger.error(
+                log_record(
+                    "renamer.invalid_name", id=ctx.event_id, path=ctx.path, error=exc
+                )
+            )
+            safe_notify(
+                f"rename:{ctx.path}",
+                f"Could not rename {ctx.path}: {exc}",
+                args=ctx.args,
+            )
+            return None
+        if on_create and renamed is None:
             renamed = self._apply_auto_on_create(
                 path=ctx.path,
                 enabled=ctx.args.require("rename-auto").value,
@@ -190,28 +205,11 @@ class Renamer(AbstractModule):
             changed=changed,
         )
 
+    def created(self, ctx: Context, system: System) -> ModuleResult | None:
+        return self._apply(ctx, on_create=True)
+
     def modified(self, ctx: Context, system: System) -> ModuleResult | None:
-        renamed = self._apply_manual(
-            path=ctx.path,
-            new_name=ctx.args.require("rename").value,
-        )
-        if renamed is None:
-            return None
-        new_path, changed = renamed
-        return ModuleResult(
-            context=replace(ctx, path=new_path),
-            changed=changed,
-        )
+        return self._apply(ctx)
 
     def moved(self, ctx: Context, system: System) -> ModuleResult | None:
-        renamed = self._apply_manual(
-            path=ctx.path,
-            new_name=ctx.args.require("rename").value,
-        )
-        if renamed is None:
-            return None
-        new_path, changed = renamed
-        return ModuleResult(
-            context=replace(ctx, path=new_path),
-            changed=changed,
-        )
+        return self._apply(ctx)

@@ -106,7 +106,7 @@ python3 main_oneshot.py --workspace-init ~/Notes
 
 | Argument | Type | Meaning |
 |---|---|---|
-| `--rename` | `str` | Rename the current file. |
+| `--rename` | `str` | Rename the current file in its folder. Supply only the filename, e.g. `--rename "Daily plan.md"`. |
 | `--rename-auto` | `bool` | On creation, add an extension to extensionless files; date one-letter filenames that already have an extension. |
 | `--rename-auto-format` | `str` | Extension for automatic renaming. Default: `md`. |
 
@@ -114,7 +114,7 @@ python3 main_oneshot.py --workspace-init ~/Notes
 
 | Argument | Type | Meaning |
 |---|---|---|
-| `--new` | `str[]` | Move the following text into a new file and leave a Markdown link: `<path>`. Relative paths start at the current note; missing extensions become `.md`. Existing files are not overwritten. |
+| `--new` | `str[]` | Move the following text into a new file in the same folder and leave a Markdown link. Supply only the filename. Omit the extension for `.md`. Existing files are preserved. |
 | `--end` | `bool` | End a `--new` block. Omit to move everything through the end of the note. |
 
 ```text

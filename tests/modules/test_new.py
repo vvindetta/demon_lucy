@@ -77,19 +77,56 @@ def test_new_preserves_body_bytes_and_optional_end(tmp_path, source, body, repla
     assert not (tmp_path / "nested.md").exists()
 
 
-def test_new_multiple_blocks_paths_and_extensions(tmp_path):
+def test_new_multiple_blocks_with_sibling_filenames(tmp_path):
     note = tmp_path / "note.md"
-    absolute = tmp_path / "absolute.txt"
     note.write_text(
-        f'--new "folder/Идея [1] (#%)?.txt"\none\n--end\nkeep\n--new "{absolute}"\ntwo'
+        '--new "Идея [1] (#%)?.txt"\none\n--end\nkeep\n--new ~draft\ntwo'
     )
     assert run(note)
-    assert (tmp_path / "folder/Идея [1] (#%)?.txt").read_text() == "one\n"
-    assert absolute.read_text() == "two"
+    assert (tmp_path / "Идея [1] (#%)?.txt").read_text() == "one\n"
+    assert (tmp_path / "~draft.md").read_text() == "two"
     assert (
         note.read_text()
-        == "[Идея \\[1\\] (#%)?](folder/Идея%20[1]%20%28%23%25%29%3F.txt)\nkeep\n[absolute](absolute.txt)"
+        == "[Идея \\[1\\] (#%)?](Идея%20[1]%20%28%23%25%29%3F.txt)\nkeep\n[~draft](~draft.md)"
     )
+
+
+@pytest.mark.parametrize("flag", ["--new", "--rename"])
+@pytest.mark.parametrize(
+    "target",
+    [
+        "./draft.md",
+        "folder/draft.md",
+        "../draft.md",
+        "{root}/draft.md",
+        "draft.md/",
+        ".",
+        "..",
+        r"folder\draft.md",
+        r"C:\draft.md",
+        "C:draft.md",
+    ],
+)
+def test_new_and_rename_require_a_filename(tmp_path, flag, target):
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    subfolder = folder / "folder"
+    subfolder.mkdir()
+    note = folder / "source.md"
+    source = f'{flag} "{target.format(root=tmp_path)}"\nbody\n'
+    note.write_text(source)
+
+    assert run(note, manager(Renamer())) is None
+    assert note.read_text() == source
+    assert set(tmp_path.rglob("*")) == {folder, subfolder, note}
+
+
+def test_invalid_manual_rename_suppresses_auto_rename_on_creation(tmp_path):
+    note = tmp_path / "a.md"
+    note.write_text("--rename ./draft.md\n")
+    instance = manager(Renamer(), flags=("--rename-auto",))
+    assert run(note, instance, FileCreatedEvent) is None
+    assert list(tmp_path.iterdir()) == [note]
 
 
 def test_new_ignores_examples_and_keeps_literal_end_markers(tmp_path):
@@ -160,7 +197,7 @@ def test_new_conflicts_do_not_overwrite_or_partially_extract(tmp_path, existing)
 
 def test_new_rejects_duplicate_destinations(tmp_path):
     note = tmp_path / "note.md"
-    source = "--new result\none\n--end\n--new ./result.md\ntwo\n"
+    source = "--new result\none\n--end\n--new result.md\ntwo\n"
     note.write_text(source)
     assert run(note) is None
     assert note.read_text() == source

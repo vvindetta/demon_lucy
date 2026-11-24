@@ -102,9 +102,9 @@ watchdog file events.
   validation and command-rule exports, `rewrite.py` expands command aliases, and `text.py`
   replaces plain text while preserving command lines, fences and generated blocks.
 - `modules/banner.py`: inserts pyfiglet banners or date banners at flag lines.
-- `modules/renamer.py`: manual `--rename` and create-time `--rename-auto` for
+- `modules/renamer.py`: same-folder `--rename <filename>` and create-time `--rename-auto` for
   one-letter scratch files with configurable output format.
-- `modules/new/`: `--new <path>` moves a text block into a new file and leaves
+- `modules/new/`: `--new <filename>` moves a text block into a sibling file and leaves
   a Markdown link. `--end` is optional at EOF. `module.py` validates and applies
   transfers; `storage.py` rolls back only unchanged files created by this run.
   Bodies remain literal during transfer; creation events are suppressed.

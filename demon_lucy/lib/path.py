@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Optional
 
 
@@ -11,6 +11,27 @@ def abs_expand_path(path_value: str) -> str:
 
 def canonical_path(path_value: str) -> str:
     return os.path.realpath(os.path.normpath(abs_expand_path(path_value)))
+
+
+def sibling_file_path(source: str, filename: str) -> Path:
+    """Build a sibling path from a single filename in either path syntax."""
+    windows_path = PureWindowsPath(filename)
+    if (
+        not filename.strip()
+        or filename in {".", ".."}
+        or "\0" in filename
+        or windows_path.name != filename
+        or (
+            os.name == "nt"
+            and (
+                ":" in filename
+                or filename.endswith((" ", "."))
+                or windows_path.is_reserved()
+            )
+        )
+    ):
+        raise ValueError(f"expected a filename without a directory: {filename!r}")
+    return Path(source).absolute().with_name(filename)
 
 
 def path_has_component(path_value: str, component: str) -> bool:

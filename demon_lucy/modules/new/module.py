@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
-from pathlib import Path
 
 from demon_lucy.lib.args.models import KnownArg, Template
 from demon_lucy.lib.args.parser import split_arg_line
@@ -11,7 +10,7 @@ from demon_lucy.lib.command_blocks import CommandBlock, find_command_blocks
 from demon_lucy.lib.logfmt import log_record
 from demon_lucy.lib.markdown_links import format_file_link
 from demon_lucy.lib.notifications import safe_notify
-from demon_lucy.lib.path import abs_expand_path, canonical_path
+from demon_lucy.lib.path import canonical_path, sibling_file_path
 from demon_lucy.lib.text_file import create_bytes_atomic, write_text_atomic
 from demon_lucy.modules.abstract_module import (
     AbstractModule,
@@ -41,7 +40,7 @@ class New(AbstractModule):
             value_type=str,
             default=[],
             literal_value_count=1,
-            description="Move the following text into a new file and leave a Markdown link. Usage: --new <path>. End with --end or the end of the note; names without an extension use .md.",
+            description="Move the following text into a new file in the same folder and leave a Markdown link. Usage: --new <filename>. End with --end or the end of the note. Names without an extension use .md.",
         ),
         KnownArg(
             name="end",
@@ -58,23 +57,14 @@ class New(AbstractModule):
             tokens = split_arg_line(lines[block.start].strip())
             flag, separator, inline_value = tokens[0].partition("=")
             values = ([inline_value] if separator else []) + tokens[1:]
-            if flag != "--new" or len(values) != 1 or not values[0].strip():
+            if flag != "--new" or len(values) != 1:
                 raise ValueError(
-                    f"line {block.start + 1}: --new requires one file path"
+                    f"line {block.start + 1}: --new requires one filename"
                 )
-            raw_path = values[0]
-            if raw_path.endswith(("/", os.sep)) or Path(raw_path).name in {
-                "",
-                ".",
-                "..",
-            }:
-                raise ValueError(f"expected a filename: {raw_path}")
-            target = Path(raw_path).expanduser()
+            target = sibling_file_path(path, values[0])
             if not target.suffix:
                 target = target.with_name(target.name + ".md")
-            if not target.is_absolute():
-                target = Path(path).parent / target
-            destination = abs_expand_path(str(target))
+            destination = str(target)
             identity = os.path.normcase(canonical_path(destination))
             if identity == os.path.normcase(canonical_path(path)):
                 raise ValueError("the destination is the source note")
@@ -110,7 +100,6 @@ class New(AbstractModule):
             if not requests:
                 return None
             for request in requests:
-                Path(request.path).parent.mkdir(parents=True, exist_ok=True)
                 identity = create_bytes_atomic(request.path, request.content)
                 created.append(CreatedFile(request.path, request.content, identity))
             for request in reversed(requests):
