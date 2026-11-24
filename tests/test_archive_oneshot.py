@@ -51,6 +51,34 @@ def _run_archive(
     return oneshot.main()
 
 
+def test_note_preserves_startup_paths_and_applies_other_flags(
+    tmp_path: Path, monkeypatch
+) -> None:
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    outside = _source(tmp_path, "outside.md", "keep outside\n", 3)
+    local = _source(notes, "now.md", "archive locally\n", 3)
+    trigger = _source(
+        notes,
+        "trigger.md",
+        f'--sys-watch-paths "{tmp_path}" --sys-config-path "{local}" '
+        "--archive-date-prefix Day-\n",
+        0,
+    )
+    rules = (
+        f'--archive-auto-pair "{outside}" "{tmp_path / "outside-past.md"}" 1\n'
+        "--archive-auto-pair now.md past.md 1\n"
+    )
+
+    assert _run_archive(notes, monkeypatch, rules, target=trigger) == 0
+    assert outside.read_text(encoding="utf-8") == "keep outside\n"
+    assert not (tmp_path / "outside-past.md").exists()
+    assert local.read_text(encoding="utf-8") == ""
+    archived = (notes / "past.md").read_text(encoding="utf-8")
+    assert archived.startswith("Day-")
+    assert archived.endswith("archive locally\n")
+
+
 @pytest.mark.parametrize("rule_source", ["config", "note"])
 @pytest.mark.parametrize("second_state", ["stale", "recent", "empty"])
 def test_oneshot_processes_each_pair_with_its_own_interval(

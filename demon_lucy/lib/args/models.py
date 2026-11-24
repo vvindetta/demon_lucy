@@ -25,6 +25,7 @@ class KnownArg:
     default: Any = None
     description: str = ""
     required: bool = False
+    startup_only: bool = False
     # Repeatable str[] groups whose values may themselves look like flags.
     literal_value_count: int = 0
     # Protect the first value while allowing more ordinary str[] values.

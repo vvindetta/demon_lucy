@@ -139,6 +139,17 @@ def parse_note_args(
         merged_unknown.extend(line_parsed.unknown)
 
         for argument in line_parsed.known:
+            if argument.startup_only:
+                logger.info(
+                    log_record(
+                        "args.file_flag_ignored",
+                        path=path,
+                        line=lineno,
+                        flag=f"--{argument.name}",
+                        reason="startup_only",
+                    )
+                )
+                continue
             existing = merged_known.get(argument.name)
             if (
                 existing is not None

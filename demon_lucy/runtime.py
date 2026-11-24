@@ -85,7 +85,8 @@ DEMON_LUCY_STARTUP_TEMPLATE: Template = [
         name="sys-config-path",
         value_type=str,
         default="config.txt",
-        description="Path to the startup config file.",
+        startup_only=True,
+        description="Path to the startup config file. Startup only.",
     ),
     KnownArg(
         name="sys-log-level",
@@ -103,7 +104,8 @@ DEMON_LUCY_STARTUP_TEMPLATE: Template = [
         name="sys-watch-paths",
         value_type=str,
         default=[],
-        description="One or more directories to watch recursively. Example: --sys-watch-paths ~/Notes ~/Work/notes.",
+        startup_only=True,
+        description="One or more directories to watch recursively. Startup only. Example: --sys-watch-paths ~/Notes ~/Work/notes.",
     ),
     KnownArg(
         name="sys-opened-event-cooldown-seconds",
