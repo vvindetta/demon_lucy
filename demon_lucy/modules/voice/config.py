@@ -48,7 +48,8 @@ TEMPLATE: Template = [
         name="voice-recorder-path",
         value_type=str,
         default="arecord",
-        description="Executable with arecord-compatible arguments for raw mono PCM16 audio.",
+        startup_only=True,
+        description="Executable with arecord-compatible arguments for raw mono PCM16 audio. Startup only.",
     ),
     KnownArg(
         name="voice-sample-rate",

@@ -94,19 +94,20 @@ def test_voice_replaces_flag_inline(tmp_path: Path, monkeypatch):
     assert note.read_text(encoding="utf-8") == "before\nprivet mir\n"
 
 
-def test_voice_inline_works_through_module_manager(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("source", [ArgSource.CONFIG, ArgSource.CLI])
+def test_inline_voice_uses_startup_recorder(tmp_path: Path, monkeypatch, source):
     note = tmp_path / "note.md"
-    note.write_text("--voice\n", encoding="utf-8")
+    note.write_text("--voice --voice-recorder-path note-recorder\n", encoding="utf-8")
 
-    monkeypatch.setattr(
-        voice_mod,
-        "listen_once",
-        lambda _args: TranscriptResult(
-            text="hello",
-            provider="offline-vosk",
-            model="/models/ru",
-        ),
-    )
+    def listen(args: ParsedArgs) -> TranscriptResult:
+        recorder = args.require("voice-recorder-path")
+        assert recorder.value == "startup-recorder"
+        assert recorder.source is source
+        return TranscriptResult(
+            text="hello", provider="offline-vosk", model="/models/ru"
+        )
+
+    monkeypatch.setattr(voice_mod, "listen_once", listen)
 
     manager = ModuleManager(
         modules=[Voice()],
@@ -115,8 +116,11 @@ def test_voice_inline_works_through_module_manager(tmp_path: Path, monkeypatch):
                 *_NOTIFICATION_TOKENS,
                 "--voice-offline-vosk-model-path",
                 "/models/ru",
+                "--voice-recorder-path",
+                "startup-recorder",
             ],
             template=DEMON_LUCY_STARTUP_TEMPLATE,
+            source=source,
         ),
     )
 
