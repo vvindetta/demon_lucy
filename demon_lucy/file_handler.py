@@ -143,7 +143,6 @@ class FileHandler(FileSystemEventHandler):
                     **path_fields,
                 )
             )
-            raise
         finally:
             changed_paths_count, changed_events_count = ignore_summary(ignore_paths)
             logger.info(
