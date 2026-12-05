@@ -216,7 +216,7 @@ Select `git` with `--sys-modules` to enable automatic commits and remote sync.
 | `--git-push-auto-merge` | `bool` | Merge remote changes and retry a rejected push when the remote is ahead. Enabled by default. |
 | `--git-upstream-auto-set` | `bool` | Set an upstream when a matching remote branch exists, preferring `origin`. Enabled by default. |
 | `--git-merge-autoresolve` | `enum` | Conflicts: `none` leaves unresolved; `ours` keeps local; `theirs` keeps remote; `union` keeps both without markers; `markers` commits both with conflict markers. |
-| `--git-command-timeout-seconds` | `float` | Timeout in seconds for local Git operations. |
+| `--git-command-timeout-seconds` | `float` | Timeout in seconds for local Git operations. Default: `30`. |
 | `--git-pull-timeout-seconds` | `float` | Timeout in seconds for pull/merge operations. |
 | `--git-network-probe-timeout-seconds` | `float` | Timeout in seconds for checking remote reachability before a pull. |
 | `--git-pull-offline-error-markers` | `str[]` | Error text fragments that identify offline or network pull failures. |

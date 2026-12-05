@@ -70,7 +70,7 @@ GIT_TEMPLATE: Template = [
     KnownArg(
         name="git-command-timeout-seconds",
         value_type=float,
-        default=8.0,
+        default=30.0,
         description="Timeout (seconds) for git add/status/commit operations.",
     ),
     KnownArg(
