@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
+import sys
 import time
 from dataclasses import replace
 from datetime import datetime
@@ -22,6 +24,7 @@ from demon_lucy.lib.operating_system import OperatingSystem
 from demon_lucy.modules.abstract_module import Context, System
 from demon_lucy.modules.git import Git
 from demon_lucy.modules.git.config import GIT_TEMPLATE
+from demon_lucy.modules.git.executor import GitExecutor
 from demon_lucy.modules.git.ops import network_ops
 from demon_lucy.modules.git.types import (
     GitCommitMessageStyle,
@@ -68,6 +71,48 @@ def test_git_fixed_string_domains_use_enums() -> None:
 @pytest.fixture
 def git_module():
     return Git()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+def test_git_timeout_stops_child_process(tmp_path, monkeypatch):
+    import fcntl
+
+    child_pid = tmp_path / "child.pid"
+    child_lock = tmp_path / "child.lock"
+    child_code = (
+        "import fcntl, os, time\n"
+        f"with open({str(child_lock)!r}, 'w') as lock:\n"
+        "    fcntl.flock(lock, fcntl.LOCK_EX)\n"
+        f"    with open({str(child_pid)!r}, 'w') as pid_file:\n"
+        "        pid_file.write(str(os.getpid()))\n"
+        "    time.sleep(30)\n"
+    )
+    fake_git = tmp_path / "git"
+    fake_git.write_text(
+        f"#!{sys.executable}\n"
+        "import subprocess, sys\n"
+        f"subprocess.run([sys.executable, '-c', {child_code!r}])\n",
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    executor = GitExecutor(repo_root=str(tmp_path), environment=dict(os.environ))
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        executor.run(["push"], timeout_seconds=1.0)
+
+    assert child_pid.is_file()
+    with child_lock.open() as lock:
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.kill(int(child_pid.read_text()), signal.SIGKILL)
+                    pytest.fail("Git child still holds its lock after the timeout")
+                time.sleep(0.02)
 
 
 def _mk_batch(**overrides) -> _RepoBatch:
