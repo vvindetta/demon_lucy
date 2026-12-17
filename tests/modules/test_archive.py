@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import os
+import socket
 import subprocess
 import time
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from watchdog.events import (
@@ -21,10 +23,11 @@ from demon_lucy.lib.args.parser import parse_args
 from demon_lucy.lib.dynamic_blocks.parser import format_dynamic_block
 from demon_lucy.lib.notifications import NotificationProvider
 from demon_lucy.lib.operating_system import OperatingSystem
-from demon_lucy.modules.abstract_module import Context, System
+from demon_lucy.modules.abstract_module import Context, RunMode, System
 from demon_lucy.modules.archive import Archive
 from demon_lucy.modules.archive import clock as archive_clock
 from demon_lucy.modules.archive import notify as archive_notify
+from demon_lucy.modules.archive import paths as archive_paths
 from demon_lucy.modules.archive import storage as archive_storage
 from demon_lucy.modules.archive.constants import ARCHIVE_TEMPLATE
 from demon_lucy.modules.archive.types import ArchiveOutputMode
@@ -91,12 +94,15 @@ def _ctx_for(
     date_prefix: str = "--- ",
     date_suffix: str = "",
     ignore_paths: list[str] | None = None,
+    run_mode: RunMode = "oneshot",
+    cross_watch_roots: bool = False,
 ) -> Context:
     resolved_pair = (
         list(pair_values) if pair_values is not None else ["now.md", "past.md"]
     )
     values: dict[str, object] = {
         "archive-auto-pair": resolved_pair,
+        "archive-cross-watch-roots": cross_watch_roots,
         "archive-auto-local": list(auto_local_values or []),
         "archive-auto-global": list(auto_global_values or []),
         "archive-global-dest-path": global_dest_path,
@@ -144,7 +150,7 @@ def _ctx_for(
     return Context(
         path=str(path),
         args=args,
-        run_mode="oneshot",
+        run_mode=run_mode,
         event_id="test",
         event=FileModifiedEvent(str(path)),
     )
@@ -439,6 +445,236 @@ def test_archive_pair_uses_source_root_for_event_from_another_watch_root(
         "--- 02.05.2026\narchive from notes\n"
     )
     assert notifications == []
+
+
+@pytest.mark.parametrize("route", ["pair", "local", "global"])
+@pytest.mark.parametrize("cross", [True, False])
+def test_daemon_scopes_automatic_sources_to_event_watch_root(
+    tmp_path: Path,
+    monkeypatch,
+    caplog,
+    route: str,
+    cross: bool,
+) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    source = first / "now.md"
+    source.write_text("archive this\n")
+    _make_stale(source, 13)
+    trigger = second / "index.html"
+    trigger.write_text("<html>test</html>")
+    dest = first / ("past.md" if route == "pair" else "archive.md")
+    ctx = _ctx_for(
+        trigger,
+        run_mode="daemon",
+        cross_watch_roots=cross,
+        pair_values=[str(source), str(dest)] if route == "pair" else [],
+        auto_global_values=[str(source)] if route == "global" else [],
+        auto_local_values=[str(source)] if route == "local" else [],
+        watch_paths=[str(first), str(second)],
+    )
+    ctx = replace(ctx, event=FileOpenedEvent(str(trigger)))
+    module = Archive()
+    if not cross:
+        monkeypatch.setattr(
+            archive_clock,
+            "content_change_timestamp",
+            lambda *a, **kw: pytest.fail("checked another root's age"),
+        )
+        monkeypatch.setattr(
+            archive_notify, "safe_notify", lambda *a, **kw: pytest.fail("popup")
+        )
+    with caplog.at_level("INFO"):
+        result = module.opened(ctx, _system(module))
+
+    if cross:
+        assert result_changes(result) == {str(source): 1, str(dest): 1}
+        assert dest.read_text().endswith("archive this\n")
+        record = next(r.message for r in caplog.records if "archive.done" in r.message)
+        assert f"path={trigger}" in record
+        assert f"src={source}" in record and f"dest={dest}" in record
+    else:
+        assert result is None
+        assert source.read_text() == "archive this\n"
+        assert not dest.exists()
+        assert "reason=different_watch_root" in caplog.text
+    assert trigger.read_text() == "<html>test</html>"
+
+
+def test_nested_watch_owns_events_even_in_one_git_repository(tmp_path: Path) -> None:
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    trigger = tmp_path / "trigger.md"
+    trigger.touch()
+    source = nested / "now.md"
+    source.write_text("child\n")
+    _make_stale(source, 13)
+    module = Archive()
+    for name in ("nested/now.md", str(source)):
+        ctx = _ctx_for(
+            trigger,
+            run_mode="daemon",
+            watch_paths=[str(nested), str(tmp_path)],
+            pair_values=[name, "past.md"],
+            force_fs=True,
+        )
+        assert module.modified(ctx, _system(module)) is None
+    assert not (tmp_path / "past.md").exists()
+    assert source.read_text() == "child\n"
+
+
+def test_manual_pair_across_watch_roots_still_works(tmp_path: Path) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    source = first / "now.md"
+    source.write_text("manual\n")
+    trigger = second / "command.md"
+    trigger.write_text("--archive-pair\n")
+    dest = first / "past.md"
+    ctx = _ctx_for(
+        trigger,
+        run_mode="daemon",
+        force_archive=True,
+        pair_values=[str(source), str(dest)],
+        watch_paths=[str(first), str(second)],
+    )
+    module = Archive()
+    assert result_changes(module.modified(ctx, _system(module))) == {
+        str(source): 1,
+        str(dest): 1,
+    }
+    assert dest.read_text().endswith("manual\n")
+
+
+@pytest.mark.parametrize(
+    "kind,reason",
+    [
+        ("link", "symlink"),
+        ("broken", "symlink"),
+        ("moved", "symlink"),
+        ("fifo", "not_regular_file"),
+        ("socket", "not_regular_file"),
+        ("gone", "event_missing"),
+        ("outside", "event_outside_watch_roots"),
+    ],
+)
+def test_daemon_skips_unsuitable_event_once_before_parsing_rules(
+    tmp_path: Path,
+    monkeypatch,
+    caplog,
+    kind: str,
+    reason: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    original = watched / "item"
+    if kind == "outside":
+        original = tmp_path / "item"
+        original.touch()
+    elif kind in {"link", "moved", "broken"}:
+        target = watched / "target"
+        if kind != "broken":
+            target.touch()
+        original.symlink_to(target)
+    elif kind == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("requires FIFOs")
+        os.mkfifo(original)
+    elif kind == "socket":
+        if not hasattr(socket, "AF_UNIX"):
+            pytest.skip("requires Unix sockets")
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind("watched/item")
+    ctx = _ctx_for(
+        original.resolve(),
+        run_mode="daemon",
+        watch_paths=[str(watched)],
+        pair_values=["incomplete"],
+        auto_local_values=["src", "bad"],
+    )
+    event = (
+        FileMovedEvent(str(watched / ".tmp"), str(original))
+        if kind == "moved"
+        else FileCreatedEvent(str(original))
+    )
+    ctx = replace(ctx, event=event)
+    module = Archive()
+    monkeypatch.setattr(
+        archive_notify, "safe_notify", lambda *a, **kw: pytest.fail("popup")
+    )
+    with caplog.at_level("INFO"):
+        assert getattr(module, event.event_type)(ctx, _system(module)) is None
+    assert caplog.text.count("archive.skip") == 1
+    assert f"reason={reason}" in caplog.text
+    assert f"src={original}" in caplog.text
+    assert "archive.rule_invalid" not in caplog.text
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires FIFOs")
+def test_fifo_selected_as_destination_is_rejected_without_blocking(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    source, dest = tmp_path / "now.md", tmp_path / "past.md"
+    source.write_text("keep\n")
+    os.mkfifo(dest)
+    module = Archive()
+    notifications = []
+    monkeypatch.setattr(
+        archive_notify, "safe_notify", lambda key, *a, **kw: notifications.append(key)
+    )
+    ctx = _ctx_for(source, run_mode="daemon", force_archive=True)
+    # Keep the test bounded even if a regression opens the pipe for blocking reads.
+    original_open = archive_storage.open_file_no_follow
+
+    def checked_open(path, flags, **kwargs):
+        if path == str(dest):
+            assert flags & os.O_NONBLOCK
+        return original_open(path, flags, **kwargs)
+
+    monkeypatch.setattr(archive_storage, "open_file_no_follow", checked_open)
+    assert module.modified(ctx, _system(module)) is None
+    assert source.read_text() == "keep\n"
+    assert dest.is_fifo()
+    assert notifications == [f"archive-operation:write_text_archive_failed:{dest}"]
+
+
+def test_relative_rules_in_hidden_subdir_share_one_event_check(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    work = tmp_path / ".preview"
+    work.mkdir()
+    trigger = work / "index.html"
+    trigger.touch()
+    for name in ("now.md", "extra.md"):
+        (work / name).write_text(name)
+        _make_stale(work / name, 13)
+    calls = []
+    original = archive_paths.find_parent_git_repo
+
+    def counted(path):
+        calls.append(path)
+        return original(path)
+
+    monkeypatch.setattr(archive_paths, "find_parent_git_repo", counted)
+    module = Archive()
+    ctx = _ctx_for(
+        trigger,
+        run_mode="daemon",
+        watch_paths=[str(tmp_path)],
+        auto_local_values=["extra.md"],
+        force_fs=True,
+    )
+    assert module.modified(ctx, _system(module))
+    assert (work / "past.md").read_text().endswith("now.md\n")
+    assert (work / "archive.md").read_text().endswith("extra.md\n")
+    assert calls == [str(trigger)]
 
 
 def test_archive_pair_still_rejects_source_outside_all_watch_roots(
@@ -816,6 +1052,18 @@ def test_archive_rejects_symlink_destination(tmp_path: Path, monkeypatch) -> Non
     assert target_path.read_text(encoding="utf-8") == "target\n"
 
 
+def _hardlink(source: Path, dest: Path) -> None:
+    try:
+        if hasattr(os, "link"):
+            os.link(source, dest)
+        else:
+            # Termux provides ln even when Android Python omits os.link.
+            subprocess.run(["ln", str(source), str(dest)], check=True, timeout=5)
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("filesystem does not support hardlinks")
+    assert source.samefile(dest) and dest.stat().st_nlink == 2
+
+
 def test_archive_rejects_hardlink_destination(tmp_path: Path, monkeypatch) -> None:
     _freeze_now(monkeypatch, 2026, 5, 2)
 
@@ -826,10 +1074,7 @@ def test_archive_rejects_hardlink_destination(tmp_path: Path, monkeypatch) -> No
     target_path = tmp_path / "target.md"
     target_path.write_text("target\n", encoding="utf-8")
     hardlink_path = tmp_path / "past.md"
-    try:
-        os.link(target_path, hardlink_path)
-    except OSError:
-        pytest.skip("filesystem does not support hardlinks")
+    _hardlink(target_path, hardlink_path)
 
     module = Archive()
     ctx = _ctx_for(now_path, force_archive=True)
@@ -848,10 +1093,7 @@ def test_archive_rejects_hardlink_source(tmp_path: Path, monkeypatch) -> None:
     target_path = tmp_path / "target.md"
     target_path.write_text("target must stay\n", encoding="utf-8")
     now_path = tmp_path / "now.md"
-    try:
-        os.link(target_path, now_path)
-    except OSError:
-        pytest.skip("filesystem does not support hardlinks")
+    _hardlink(target_path, now_path)
     _make_stale(now_path, 1.0)
 
     module = Archive()
@@ -874,10 +1116,7 @@ def test_source_rewrite_validates_opened_file_before_truncating(
     protected_path = tmp_path / "protected.md"
     protected_path.write_text("protected must stay\n", encoding="utf-8")
     hardlink_path = tmp_path / "hardlink.md"
-    try:
-        os.link(protected_path, hardlink_path)
-    except OSError:
-        pytest.skip("filesystem does not support hardlinks")
+    _hardlink(protected_path, hardlink_path)
 
     open_flags: list[int] = []
 
@@ -901,7 +1140,7 @@ def test_source_rewrite_validates_opened_file_before_truncating(
         )
         is False
     )
-    assert open_flags == [os.O_WRONLY | os.O_CREAT]
+    assert open_flags == [os.O_WRONLY | os.O_CREAT | getattr(os, "O_NONBLOCK", 0)]
     assert source_path.read_text(encoding="utf-8") == "source must stay\n"
     assert protected_path.read_text(encoding="utf-8") == "protected must stay\n"
 
@@ -1091,13 +1330,14 @@ def test_archive_operation_failure_notifies_user(tmp_path: Path, monkeypatch) ->
 
     original_write = archive_storage.write_text_no_follow
 
-    def fail_source_write(path_value, content, *, operating_system):
+    def fail_source_write(path_value, content, *, operating_system, expected=None):
         if path_value == str(active_path.resolve()):
             return False
         return original_write(
             path_value,
             content,
             operating_system=operating_system,
+            expected=expected,
         )
 
     monkeypatch.setattr(
@@ -2079,4 +2319,207 @@ def test_force_fs_flag_skips_git_even_in_repo(tmp_path: Path, monkeypatch) -> No
 
     assert ignore is None
     assert now_path.read_text(encoding="utf-8") == "keep\n"
+
+
+def test_burst_of_opens_uses_one_git_age_check_and_tracks_changes(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    def git(*args):
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            timeout=10,
+        )
+
+    git("init", "-q", "-b", "main")
+    source = tmp_path / "now.md"
+    source.write_text("fresh\n")
+    git("add", "now.md")
+    git("commit", "-qm", "first")
+    git("pack-refs", "--all")
+    module = Archive()
+    system = _system(module)
+    commands = []
+    run = file_time.subprocess.run
+
+    def counted(command, **kwargs):
+        if command[1] in {"log", "status"}:
+            commands.append(command[1])
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(file_time.subprocess, "run", counted)
+    for i in range(100):
+        trigger = tmp_path / f"asset-{i}.html"
+        trigger.touch()
+        ctx = _ctx_for(trigger, run_mode="daemon", watch_paths=[str(tmp_path)])
+        ctx = replace(ctx, event=FileOpenedEvent(str(trigger)))
+        assert module.opened(ctx, system) is None
+    assert commands == ["status", "log"]
+
+    # An empty commit changes the branch ref without touching the source.
+    git("commit", "--allow-empty", "-qm", "advance HEAD")
+    assert module.opened(ctx, system) is None
+    assert commands == ["status", "log"] * 2
+    source.write_text("newer\n")
+    assert module.opened(ctx, system) is None
+    assert commands[-1] == "status" and len(commands) == 5
+    git("add", "now.md")
+    assert module.opened(ctx, system) is None
+    assert commands[-1] == "status" and len(commands) == 6
+    assert not (tmp_path / "past.md").exists()
+    # A different age on the same source must take effect immediately.
+    ctx = _ctx_for(trigger, run_mode="daemon", pair_values=["now.md", "past.md", "0"])
+    assert module.modified(ctx, system)
+    assert (tmp_path / "past.md").read_text().endswith("newer\n")
+
+
+def test_age_cache_rechecks_deadline_expiry_and_bypasses_manual_and_oneshot(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    (git_dir / "HEAD").write_text("ref: refs/heads/main\n")
+    source = tmp_path / "now.md"
+    source.write_text("unchanged\n")
+    trigger = tmp_path / "other.md"
+    trigger.touch()
+    ctx = _ctx_for(trigger, run_mode="daemon")
+    module = Archive()
+    system = _system(module)
+    times = SimpleNamespace(wall=1_000_000.0, elapsed=0.0)
+    monkeypatch.setattr(
+        archive_clock,
+        "time",
+        SimpleNamespace(time=lambda: times.wall, monotonic=lambda: times.elapsed),
+    )
+    activity = [times.wall - 12 * 3600 + 10]
+    calls = []
+
+    def timestamp(path, **_):
+        calls.append(path)
+        return activity[0]
+
+    monkeypatch.setattr(archive_clock, "content_change_timestamp", timestamp)
+    monkeypatch.setattr(archive_clock, "git_last_commit_timestamp", lambda path: None)
+    assert module.modified(ctx, system) is None
+    times.wall += 9
+    assert module.modified(ctx, system) is None
+    assert len(calls) == 1
+    # The old deadline is not evidence that it is safe to archive.
+    activity[0] = times.wall
+    times.wall += 1
+    assert module.modified(ctx, system) is None
+    assert len(calls) == 2
+    times.elapsed += archive_clock._RECHECK_SECONDS
+    assert module.modified(ctx, system) is None
+    assert len(calls) == 3
+    assert module.modified(replace(ctx, run_mode="oneshot"), system) is None
+    assert len(calls) == 4
+    forced = _ctx_for(trigger, run_mode="daemon", force_archive=True)
+    assert module.modified(forced, system)
+    assert len(calls) == 4
+    assert (tmp_path / "past.md").read_text().endswith("unchanged\n")
+
+
+def test_save_during_archive_write_preserves_the_new_source(
+    tmp_path: Path,
+    monkeypatch,
+    caplog,
+) -> None:
+    source = tmp_path / "now.md"
+    source.write_text("old version\n")
+    _make_stale(source, 13)
+    original_write = archive_storage.write_text_archive_entry
+
+    def save_during_write(**kwargs):
+        result = original_write(**kwargs)
+        replacement = tmp_path / ".editor"
+        replacement.write_text("new version\n")
+        replacement.replace(source)
+        return result
+
+    monkeypatch.setattr(archive_storage, "write_text_archive_entry", save_during_write)
+    module = Archive()
+    ctx = _ctx_for(source, run_mode="daemon")
+    assert module.modified(ctx, _system(module)) is None
+    assert source.read_text() == "new version\n"
+    assert (tmp_path / "past.md").read_text().endswith("old version\n")
+    assert "reason=rewrite_source_failed" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "probe", ["content_change_timestamp", "git_last_commit_timestamp"]
+)
+def test_replacement_during_age_check_does_not_archive_new_content(
+    tmp_path: Path,
+    monkeypatch,
+    caplog,
+    probe: str,
+) -> None:
+    source = tmp_path / "now.md"
+    source.write_text("old\n")
+    _make_stale(source, 13)
+    replacement = tmp_path / ".save"
+    replacement.write_text("new\n")
+    ctx = _ctx_for(source, run_mode="daemon")
+    module = Archive()
+
+    def timestamp(path, **_):
+        replacement.replace(path)
+        return time.time() - 24 * 3600
+
+    monkeypatch.setattr(archive_clock, probe, timestamp)
+    with caplog.at_level("INFO"):
+        assert module.modified(ctx, _system(module)) is None
+    assert "reason=source_changed" in caplog.text
+    assert source.read_text() == "new\n"
+    assert not (tmp_path / "past.md").exists()
+
+
+def test_git_cache_invalidates_on_linked_worktree_ref_change(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = tmp_path / "worktree"
+    repo.mkdir()
+    common = tmp_path / "common"
+    worktree = common / "worktrees" / "a"
+    worktree.mkdir(parents=True)
+    (repo / ".git").write_text(f"gitdir: {worktree}\n")
+    (worktree / "commondir").write_text("../..\n")
+    (worktree / "HEAD").write_text("ref: refs/heads/topic\n")
+    source = repo / "now.md"
+    source.write_text("entry\n")
+    ref = common / "refs" / "heads" / "topic"
+    ref.parent.mkdir(parents=True)
+    ref.write_text("a" * 40)
+    module = Archive()
+    ctx = _ctx_for(source, run_mode="daemon")
+    system = _system(module)
+    calls = []
+
+    def timestamp(path, **_):
+        calls.append(path)
+        return time.time() if len(calls) == 1 else time.time() - 24 * 3600
+
+    monkeypatch.setattr(archive_clock, "content_change_timestamp", timestamp)
+    monkeypatch.setattr(archive_clock, "git_last_commit_timestamp", lambda path: None)
+    assert module.modified(ctx, system) is None
+    assert module.modified(ctx, system) is None
+    assert calls == [str(source)]
+    ref.write_text("b" * 40 + "\n")
+    assert module.modified(ctx, system)
+    assert (repo / "past.md").read_text().endswith("entry\n")
     assert not (tmp_path / "past.md").exists()

@@ -48,6 +48,13 @@ ARCHIVE_TEMPLATE: Template = [
         description="Archive idle sources using --archive-global-dest-path or the Git repository root fallback. Usage: --archive-auto-global <src> [idle_hours] [text|file].",
     ),
     KnownArg(
+        name="archive-cross-watch-roots",
+        value_type=bool,
+        default=False,
+        startup_only=True,
+        description="Allow daemon events in one watched directory to trigger automatic archive rules for sources in another. Manual commands and oneshot already allow this.",
+    ),
+    KnownArg(
         name="archive-ignore-paths",
         value_type=str,
         default=[".lucy"],

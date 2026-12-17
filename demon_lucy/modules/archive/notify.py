@@ -1,13 +1,39 @@
 from __future__ import annotations
 
 import logging
+import os
 
+from demon_lucy.lib.args.models import ArgSource
 from demon_lucy.lib.logfmt import log_record
 from demon_lucy.lib.notifications import safe_notify
 from demon_lucy.lib.path import canonical_path
 from demon_lucy.modules.abstract_module import Context
+from demon_lucy.modules.archive.types import ArchiveRequest
 
 logger = logging.getLogger(__name__)
+
+
+def event_path(ctx: Context) -> str:
+    event = ctx.event
+    if event is None:
+        return ctx.path
+    return os.fsdecode(
+        event.dest_path if event.event_type == "moved" else event.src_path
+    )
+
+
+def skip(ctx: Context, reason: str, **details: object) -> None:
+    logger.info(
+        log_record(
+            "archive.skip",
+            id=ctx.event_id,
+            reason=reason,
+            event=ctx.event.event_type if ctx.event else None,
+            src=event_path(ctx),
+            path=ctx.path,
+            **details,
+        )
+    )
 
 
 def _detail_text(**items: object) -> str:
@@ -40,14 +66,36 @@ def archive_issue(
     reason: str,
     summary: str,
     scope: str | None = None,
+    request: ArchiveRequest | None = None,
+    flag: str | None = None,
+    line: int | None = None,
     **details: object,
 ) -> None:
     path = canonical_path(ctx.path)
-    log_details = {"reason": reason, "path": path, **details}
-    logger.error(log_record(action, **log_details))
+    if request is not None:
+        flag = flag or request.flag
+        if flag == request.flag:
+            line = request.line
+    argument = ctx.args.find(flag.removeprefix("--")) if flag else None
+    source = argument.source if argument else None
+    if argument and line is None:
+        locations = argument.flag_lines or argument.lines
+        if locations and len(set(locations)) == 1:
+            line = locations[0]
+    context = dict(
+        id=ctx.event_id,
+        event=ctx.event.event_type if ctx.event else None,
+        path=path,
+        reason=reason,
+        flag=flag,
+        source=source,
+        line=line,
+        config=_config_path(ctx) if source is ArgSource.CONFIG else None,
+    )
+    logger.error(log_record(action, **context, **details))
 
     scope_value = scope or str(details.get("target") or details.get("selector") or path)
-    message_details = _detail_text(path=path, reason=reason, **details)
+    message_details = _detail_text(**context, **details)
     message = summary
     if message_details:
         message += f"\n\n{message_details}"

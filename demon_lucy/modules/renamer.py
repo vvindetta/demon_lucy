@@ -1,5 +1,6 @@
 import logging
 import os
+import stat
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -8,7 +9,7 @@ from typing import Iterator, Optional
 from demon_lucy.lib.args.models import KnownArg, Template
 from demon_lucy.lib.logfmt import log_record
 from demon_lucy.lib.notifications import safe_notify
-from demon_lucy.lib.path import sibling_file_path
+from demon_lucy.lib.path import path_is_inside, sibling_file_path
 from demon_lucy.modules.abstract_module import (
     AbstractModule,
     Context,
@@ -17,6 +18,16 @@ from demon_lucy.modules.abstract_module import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _regular_file(path: str) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and not (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
 
 
 class Renamer(AbstractModule):
@@ -112,20 +123,20 @@ class Renamer(AbstractModule):
             return None
 
         old_path = path
-        if os.path.isdir(old_path):
+        if not _regular_file(old_path):
             return None
 
         new_path = str(sibling_file_path(old_path, new_name.strip()))
 
         if old_path == new_path:
             return None
-        if os.path.exists(new_path):
+        if os.path.lexists(new_path):
             return None
 
         try:
             os.rename(old_path, new_path)
             return new_path, {old_path: 1, new_path: 1}
-        except (FileNotFoundError, OSError):
+        except OSError:
             return None
 
     def _apply_auto_on_create(
@@ -139,7 +150,7 @@ class Renamer(AbstractModule):
             return None
 
         old_path = path
-        if os.path.isdir(old_path):
+        if not _regular_file(old_path):
             return None
 
         now = datetime.now()
@@ -161,24 +172,55 @@ class Renamer(AbstractModule):
             new_path = os.path.abspath(os.path.join(dir_path, candidate))
             if old_path == new_path:
                 return None
-            if os.path.exists(new_path):
+            if os.path.lexists(new_path):
                 continue
 
             try:
                 os.rename(old_path, new_path)
                 return new_path, {old_path: 1, new_path: 1}
-            except FileNotFoundError:
-                return None
-            except OSError:
+            except FileExistsError:
                 continue
+            except OSError:
+                return None
         return None
 
     def _apply(self, ctx: Context, *, on_create: bool = False) -> ModuleResult | None:
-        try:
-            renamed = self._apply_manual(
-                path=ctx.path,
-                new_name=ctx.args.require("rename").value,
+        new_name = ctx.args.require("rename").value
+        auto = on_create and ctx.args.require("rename-auto").value
+        if new_name is None and not auto:
+            return None
+
+        # The manager resolves symlinks in ctx.path. Watchdog still carries
+        # the original directory entry, including the destination of a save.
+        event = ctx.event
+        original = ctx.path
+        if event is not None:
+            original = os.fsdecode(
+                event.dest_path if event.event_type == "moved" else event.src_path
             )
+        roots = ctx.args.require("sys-watch-paths").value
+        reason = None
+        if os.path.islink(original):
+            reason = "symlink"
+        elif roots and not any(
+            path_is_inside(ctx.path, root) for root in roots if root
+        ):
+            reason = "outside_watch_roots"
+        if reason:
+            logger.info(
+                log_record(
+                    "renamer.skip",
+                    id=ctx.event_id,
+                    reason=reason,
+                    src=original,
+                    path=ctx.path,
+                    event=event.event_type if event else None,
+                )
+            )
+            return None
+
+        try:
+            renamed = self._apply_manual(path=ctx.path, new_name=new_name)
         except ValueError as exc:
             logger.error(
                 log_record(
@@ -191,10 +233,10 @@ class Renamer(AbstractModule):
                 args=ctx.args,
             )
             return None
-        if on_create and renamed is None:
+        if auto and renamed is None:
             renamed = self._apply_auto_on_create(
                 path=ctx.path,
-                enabled=ctx.args.require("rename-auto").value,
+                enabled=auto,
                 extension=ctx.args.require("rename-auto-format").value,
             )
         if renamed is None:

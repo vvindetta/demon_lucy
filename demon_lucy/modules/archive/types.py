@@ -17,3 +17,5 @@ class ArchiveRequest:
     dest_selector: str | None
     idle_hours: float
     force: bool
+    flag: str
+    line: int | None = None

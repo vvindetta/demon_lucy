@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import logging
 import os
 
 from demon_lucy.lib.args.models import Template
 from demon_lucy.lib.date_sections import format_date_section_header
 from demon_lucy.lib.dynamic_blocks.parser import partition_dynamic_blocks
+from demon_lucy.lib.logfmt import log_record
 from demon_lucy.lib.operating_system import OperatingSystem
 from demon_lucy.modules.abstract_module import (
     AbstractModule,
@@ -15,14 +17,18 @@ from demon_lucy.modules.abstract_module import (
 
 from demon_lucy.modules.archive import clock, notify, paths, requests, storage
 from demon_lucy.modules.archive.constants import ARCHIVE_TEMPLATE
-from demon_lucy.modules.archive.types import ArchiveRequest
-from demon_lucy.modules.archive.types import ArchiveOutputMode
+from demon_lucy.modules.archive.types import ArchiveOutputMode, ArchiveRequest
+
+logger = logging.getLogger(__name__)
 
 
 class Archive(AbstractModule):
     name: str = "archive"
     priority: int = 25
     template: Template = ARCHIVE_TEMPLATE
+
+    def __init__(self) -> None:
+        self._activity = clock.ActivityCache()
 
     def _read_source_content(
         self,
@@ -41,7 +47,7 @@ class Archive(AbstractModule):
                     ctx,
                     reason="source_symlink_rejected",
                     role="src",
-                    flag=paths.source_flag_for_request(request),
+                    request=request,
                     target=src_path,
                 )
             elif storage.has_multiple_hard_links(src_path):
@@ -49,13 +55,14 @@ class Archive(AbstractModule):
                     ctx,
                     reason="source_hardlink_rejected",
                     role="src",
-                    flag=paths.source_flag_for_request(request),
+                    request=request,
                     target=src_path,
                 )
             else:
                 notify.operation_failed(
                     ctx,
                     reason="read_source_failed",
+                    request=request,
                     target=src_path,
                 )
             return None
@@ -66,6 +73,7 @@ class Archive(AbstractModule):
             notify.operation_failed(
                 ctx,
                 reason="invalid_dynamic_blocks",
+                request=request,
                 target=src_path,
                 error=exc,
             )
@@ -83,12 +91,11 @@ class Archive(AbstractModule):
         *,
         src_path: str,
         body: str,
-        retained_source: str,
         timestamp: float | None,
         base_dir: str,
         allowed_root: str,
         operating_system: OperatingSystem,
-    ) -> dict[str, int] | None:
+    ) -> tuple[str, bool] | None:
         dest_path = paths.resolve_text_dest_path(
             ctx,
             request,
@@ -119,26 +126,12 @@ class Archive(AbstractModule):
             notify.operation_failed(
                 ctx,
                 reason="write_text_archive_failed",
+                request=request,
                 target=dest_path,
             )
             return None
 
-        if not storage.write_text_no_follow(
-            src_path,
-            retained_source,
-            operating_system=operating_system,
-        ):
-            notify.operation_failed(
-                ctx,
-                reason="rewrite_source_failed",
-                target=src_path,
-            )
-            return None
-
-        changed: dict[str, int] = {src_path: 1}
-        if appended:
-            changed[dest_path] = 1
-        return changed
+        return dest_path, appended
 
     def _archive_file(
         self,
@@ -147,12 +140,11 @@ class Archive(AbstractModule):
         *,
         src_path: str,
         body: str,
-        retained_source: str,
         timestamp: float | None,
         base_dir: str,
         allowed_root: str,
         operating_system: OperatingSystem,
-    ) -> dict[str, int] | None:
+    ) -> tuple[str, bool] | None:
         dest_dir = paths.resolve_dest_dir(
             ctx,
             request,
@@ -172,6 +164,7 @@ class Archive(AbstractModule):
             notify.operation_failed(
                 ctx,
                 reason="unique_archive_name_failed",
+                request=request,
                 target=dest_dir,
             )
             return None
@@ -183,6 +176,7 @@ class Archive(AbstractModule):
                 reason="config_path_rejected",
                 role="dest",
                 flag=paths.dest_flag_for_request(request),
+                request=request,
                 target=dest_path,
             )
             return None
@@ -194,37 +188,23 @@ class Archive(AbstractModule):
             notify.operation_failed(
                 ctx,
                 reason="write_file_archive_failed",
+                request=request,
                 target=dest_path,
             )
             return None
-        if not storage.write_text_no_follow(
-            src_path,
-            retained_source,
-            operating_system=operating_system,
-        ):
-            notify.operation_failed(
-                ctx,
-                reason="rewrite_source_failed",
-                target=src_path,
-            )
-            return None
-        return {src_path: 1, dest_path: 1}
+        return dest_path, True
 
     def _archive_request(
         self,
         ctx: Context,
         request: ArchiveRequest,
+        event: paths.ArchiveEvent,
         operating_system: OperatingSystem,
     ) -> dict[str, int] | None:
-        base_dir = paths.event_base_dir(ctx)
-        allowed_root = paths.archive_allowed_root(ctx)
+        base_dir = event.base_dir
+        allowed_root = paths.source_allowed_root(ctx, request, event)
         if allowed_root is None:
             return None
-        allowed_root = paths.source_allowed_root(
-            ctx,
-            selector=request.src_selector,
-            current_allowed_root=allowed_root,
-        )
 
         src_path = paths.resolve_source_path(
             ctx,
@@ -235,7 +215,8 @@ class Archive(AbstractModule):
         if not src_path:
             return None
 
-        if not request.force and not clock.is_stale(ctx, src_path, request.idle_hours):
+        stamp = self._activity.eligible_source(ctx, src_path, request)
+        if stamp is None:
             return None
 
         source_content = self._read_source_content(
@@ -249,30 +230,59 @@ class Archive(AbstractModule):
         body, retained_source = source_content
 
         timestamp = clock.archive_entry_timestamp(ctx, src_path)
-        if request.output_mode is ArchiveOutputMode.TEXT:
-            return self._archive_text(
-                ctx,
-                request,
-                src_path=src_path,
-                body=body,
-                retained_source=retained_source,
-                timestamp=timestamp,
-                base_dir=base_dir,
-                allowed_root=allowed_root,
-                operating_system=operating_system,
-            )
-
-        return self._archive_file(
+        # An editor can replace the source while Git is checking its age.
+        try:
+            if storage.file_stamp(os.lstat(src_path)) != stamp:
+                notify.skip(ctx, "source_changed", target=src_path)
+                return None
+        except OSError:
+            notify.skip(ctx, "source_unavailable", target=src_path)
+            return None
+        write_archive = (
+            self._archive_text
+            if request.output_mode is ArchiveOutputMode.TEXT
+            else self._archive_file
+        )
+        result = write_archive(
             ctx,
             request,
             src_path=src_path,
             body=body,
-            retained_source=retained_source,
             timestamp=timestamp,
             base_dir=base_dir,
             allowed_root=allowed_root,
             operating_system=operating_system,
         )
+        if result is None:
+            return None
+        dest_path, written = result
+        if not storage.write_text_no_follow(
+            src_path,
+            retained_source,
+            operating_system=operating_system,
+            expected=stamp,
+        ):
+            notify.operation_failed(
+                ctx,
+                reason="rewrite_source_failed",
+                request=request,
+                target=src_path,
+            )
+            return None
+        logger.info(
+            log_record(
+                "archive.done",
+                id=ctx.event_id,
+                event=ctx.event.event_type if ctx.event else None,
+                path=ctx.path,
+                flag=request.flag,
+                line=request.line,
+                src=src_path,
+                dest=dest_path,
+                written=written,
+            )
+        )
+        return {src_path: 1, dest_path: 1} if written else {src_path: 1}
 
     @staticmethod
     def _merge_changes(
@@ -291,11 +301,12 @@ class Archive(AbstractModule):
         ctx: Context,
         operating_system: OperatingSystem,
     ) -> dict[str, int] | None:
-        if paths.is_ignored_path(ctx, ctx.path, role="event"):
+        event = paths.archive_event(ctx)
+        if event is None:
             return None
         return self._merge_changes(
             [
-                self._archive_request(ctx, request, operating_system)
+                self._archive_request(ctx, request, event, operating_system)
                 for request in requests.requests_for_context(ctx)
             ]
         )

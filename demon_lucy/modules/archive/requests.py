@@ -59,6 +59,7 @@ def idle_and_mode_from_tail_values(
     values: list[str],
     fallback_idle_hours: float,
     fallback_mode: ArchiveOutputMode,
+    line: int | None = None,
 ) -> tuple[float, ArchiveOutputMode] | None:
     idle_hours = fallback_idle_hours
     output_mode = fallback_mode
@@ -76,6 +77,7 @@ def idle_and_mode_from_tail_values(
                 ctx,
                 flag=flag,
                 token=token,
+                line=line,
                 reason="invalid_trailing_token",
             )
             return None
@@ -83,13 +85,16 @@ def idle_and_mode_from_tail_values(
     return idle_hours, output_mode
 
 
-def _pair_request(ctx: Context, values: list[str]) -> ArchiveRequest | None:
+def _pair_request(
+    ctx: Context, values: list[str], line: int | None
+) -> ArchiveRequest | None:
     if not values:
         return None
     if len(values) < 2:
         notify.invalid_rule(
             ctx,
             flag="--archive-auto-pair",
+            line=line,
             reason="missing_src_or_dest",
         )
         return None
@@ -97,6 +102,7 @@ def _pair_request(ctx: Context, values: list[str]) -> ArchiveRequest | None:
     tail = idle_and_mode_from_tail_values(
         ctx,
         flag="--archive-auto-pair",
+        line=line,
         values=values[2:],
         fallback_idle_hours=ctx.args.require("archive-idle-hours").value,
         fallback_mode=ctx.args.require("archive-default-mode").value,
@@ -106,6 +112,8 @@ def _pair_request(ctx: Context, values: list[str]) -> ArchiveRequest | None:
     idle_hours, output_mode = tail
     return ArchiveRequest(
         route="pair",
+        flag="--archive-auto-pair",
+        line=line,
         output_mode=output_mode,
         src_selector=values[0],
         dest_selector=values[1],
@@ -114,26 +122,26 @@ def _pair_request(ctx: Context, values: list[str]) -> ArchiveRequest | None:
     )
 
 
-def pair_rule_values(ctx: Context) -> list[list[str]]:
+def pair_rule_values(ctx: Context) -> list[tuple[int | None, list[str]]]:
     argument = ctx.args.require("archive-auto-pair")
     values = [value.strip() for value in argument.value]
     if not values:
         return []
     if not argument.lines:
-        return [values]
+        return [(None, values)]
 
     # The parser retains a line number for every value. Keep optional age/mode
     # tokens with their own pair instead of guessing boundaries from filenames.
     groups: dict[int, list[str]] = {}
     for line, value in zip(argument.lines, values, strict=True):
         groups.setdefault(line, []).append(value)
-    return list(groups.values())
+    return list(groups.items())
 
 
 def auto_pair_requests(ctx: Context) -> list[ArchiveRequest]:
     requests: list[ArchiveRequest] = []
-    for values in pair_rule_values(ctx):
-        request = _pair_request(ctx, values)
+    for line, values in pair_rule_values(ctx):
+        request = _pair_request(ctx, values, line)
         if request is not None:
             requests.append(request)
     return requests
@@ -188,6 +196,7 @@ def auto_local_request(ctx: Context) -> ArchiveRequest | None:
     idle_hours, output_mode = tail
     return ArchiveRequest(
         route="local",
+        flag="--archive-auto-local",
         output_mode=output_mode,
         src_selector=values[0],
         dest_selector=None,
@@ -212,6 +221,7 @@ def auto_global_request(ctx: Context) -> ArchiveRequest | None:
     idle_hours, output_mode = tail
     return ArchiveRequest(
         route="global",
+        flag="--archive-auto-global",
         output_mode=output_mode,
         src_selector=values[0],
         dest_selector=None,
@@ -294,6 +304,7 @@ def manual_requests(ctx: Context) -> list[ArchiveRequest]:
     return [
         ArchiveRequest(
             route=route,
+            flag=flag,
             output_mode=mode,
             src_selector=os.path.basename(ctx.path),
             dest_selector=None,
@@ -314,6 +325,7 @@ def archive_command_requests(ctx: Context) -> list[ArchiveRequest]:
     return [
         ArchiveRequest(
             route=route,
+            flag="--archive",
             output_mode=ctx.args.require("archive-default-mode").value,
             src_selector=os.path.basename(ctx.path),
             dest_selector=None,

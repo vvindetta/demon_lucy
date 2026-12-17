@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import stat
 
 from demon_lucy.lib.args.line_edit import delete_args_from_string
 from demon_lucy.lib.date_sections import parse_exact_date_section_header
@@ -8,6 +9,12 @@ from demon_lucy.lib.file_open import open_file_no_follow
 from demon_lucy.lib.operating_system import OperatingSystem
 
 from demon_lucy.modules.archive.constants import STRIP_FLAGS
+
+FileStamp = tuple[int, int, int, int, int]
+
+
+def file_stamp(info: os.stat_result) -> FileStamp:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
 def strip_archive_command_lines(lines: list[str]) -> list[str]:
@@ -157,10 +164,11 @@ def read_text_no_follow(
     try:
         file_descriptor = open_file_no_follow(
             path_value,
-            os.O_RDONLY,
+            os.O_RDONLY | getattr(os, "O_NONBLOCK", 0),
             operating_system=operating_system,
         )
-        if os.fstat(file_descriptor).st_nlink > 1:
+        info = os.fstat(file_descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
             os.close(file_descriptor)
             file_descriptor = None
             return None
@@ -181,15 +189,24 @@ def write_text_no_follow(
     content: str,
     *,
     operating_system: OperatingSystem,
+    expected: FileStamp | None = None,
 ) -> bool:
     file_descriptor: int | None = None
     try:
+        flags = os.O_WRONLY | getattr(os, "O_NONBLOCK", 0)
+        if expected is None:
+            flags |= os.O_CREAT
         file_descriptor = open_file_no_follow(
             path_value,
-            os.O_WRONLY | os.O_CREAT,
+            flags,
             operating_system=operating_system,
         )
-        if os.fstat(file_descriptor).st_nlink > 1:
+        info = os.fstat(file_descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink > 1
+            or (expected is not None and file_stamp(info) != expected)
+        ):
             os.close(file_descriptor)
             file_descriptor = None
             return False

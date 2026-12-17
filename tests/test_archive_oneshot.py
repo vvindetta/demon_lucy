@@ -207,6 +207,60 @@ def test_invalid_pair_does_not_discard_other_configured_pairs(
         .endswith("archive valid\n")
     )
     assert "reason=invalid_trailing_token" in caplog.text
+    assert "flag=--archive-auto-pair" in caplog.text
+    assert "source=config | line=5" in caplog.text
+    assert f"config={tmp_path / 'lucy.cfg'}" in caplog.text
+    assert "archive.rule_invalid | id=evt-" in caplog.text
+    assert "event=modified" in caplog.text
+
+
+@pytest.mark.parametrize("origin", ["file", "cli"])
+def test_rule_diagnostics_report_actual_origin(
+    tmp_path: Path, monkeypatch, caplog, origin: str
+) -> None:
+    invalid = ["--archive-auto-pair", "now.md", "past.md", "bad-mode"]
+    text = "trigger\n"
+    if origin == "file":
+        text += " ".join(invalid) + "\n"
+    target = _source(tmp_path, "trigger.md", text, 0)
+    assert (
+        _run_archive(
+            tmp_path,
+            monkeypatch,
+            "",
+            target=target,
+            cli=invalid if origin == "cli" else None,
+        )
+        == 0
+    )
+    record = next(
+        r.message for r in caplog.records if "archive.rule_invalid" in r.message
+    )
+    assert f"source={origin}" in record and "token=bad-mode" in record
+    assert ("line=2" in record) == (origin == "file")
+    assert "config=" not in record
+
+
+def test_oneshot_directory_preserves_relative_selector_base(
+    tmp_path: Path, monkeypatch
+) -> None:
+    trigger = tmp_path / "subdirectory"
+    trigger.mkdir()
+    source = _source(tmp_path, "now.md", "original\n", 13)
+    other = _source(trigger, "now.md", "untouched\n", 13)
+    assert (
+        _run_archive(
+            tmp_path,
+            monkeypatch,
+            "--archive-auto-pair now.md past.md\n",
+            target=trigger,
+        )
+        == 0
+    )
+    assert source.read_text() == ""
+    assert (tmp_path / "past.md").read_text().endswith("original\n")
+    assert other.read_text() == "untouched\n"
+    assert not (trigger / "past.md").exists()
 
 
 @pytest.mark.parametrize("override_source", ["cli", "note"])

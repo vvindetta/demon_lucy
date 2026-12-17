@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-import logging
 import os
+import stat
+from dataclasses import dataclass
+from functools import cached_property
+from pathlib import Path
 
-from demon_lucy.lib.logfmt import log_record
 from demon_lucy.lib.path import (
     canonical_path,
     find_parent_git_repo,
@@ -15,22 +17,12 @@ from demon_lucy.modules.abstract_module import Context
 from demon_lucy.modules.archive import notify
 from demon_lucy.modules.archive.types import ArchiveRequest
 
-logger = logging.getLogger(__name__)
-
 
 def is_ignored_path(ctx: Context, path_value: str, *, role: str) -> bool:
     for selector in ctx.args.require("archive-ignore-paths").value:
         if path_matches_selector(path_value, selector):
-            logger.info(
-                log_record(
-                    "archive.skip",
-                    id=ctx.event_id,
-                    reason="ignored_path",
-                    path=ctx.path,
-                    role=role,
-                    target=path_value,
-                    selector=selector,
-                )
+            notify.skip(
+                ctx, "ignored_path", role=role, target=path_value, selector=selector
             )
             return True
     return False
@@ -48,65 +40,116 @@ def selector_has_parent_reference(selector: str) -> bool:
     return any(part == ".." for part in normalized.split(os.sep))
 
 
-def event_path_is_inside_configured_watch_roots(ctx: Context) -> bool:
-    watch_roots = configured_watch_roots(ctx)
-    if not watch_roots:
-        return True
-
-    event_path = canonical_path(ctx.path)
-    return any(path_is_inside(event_path, root) for root in watch_roots)
-
-
-def configured_watch_roots(ctx: Context) -> list[str]:
-    watch_paths: list[str] = ctx.args.require("sys-watch-paths").value
-    return [canonical_path(watch_path) for watch_path in watch_paths if watch_path]
+def _watch_root(resolved: str, roots: tuple[str, ...]) -> str | None:
+    # Both sides are already canonical. A nested watch owns its own events.
+    path = Path(resolved)
+    return max(
+        (root for root in roots if path.is_relative_to(root)), key=len, default=None
+    )
 
 
-def archive_allowed_root(ctx: Context) -> str | None:
-    if not event_path_is_inside_configured_watch_roots(ctx):
-        notify.security_block(
-            ctx,
-            reason="event_outside_watch_roots",
-            role="event",
-            target=canonical_path(ctx.path),
+@dataclass(frozen=True)
+class ArchiveEvent:
+    path: str
+    roots: tuple[str, ...]
+    watch_root: str | None
+
+    @cached_property
+    def base_dir(self) -> str:
+        # Preserve the existing relative-selector base, including oneshot.
+        return os.path.dirname(self.path)
+
+    @cached_property
+    def allowed_root(self) -> str:
+        return find_parent_git_repo(self.path) or self.base_dir
+
+
+def archive_event(ctx: Context) -> ArchiveEvent | None:
+    original = notify.event_path(ctx)
+    if is_ignored_path(ctx, ctx.path, role="event"):
+        return None
+    # A preceding module may have renamed a real note. Inspect the original
+    # entry for links, but use the current name to check type and existence.
+    if original != ctx.path and os.path.islink(original):
+        notify.skip(ctx, "symlink", target=ctx.path)
+        return None
+    resolved = canonical_path(ctx.path)
+    roots = tuple(
+        canonical_path(root)
+        for root in ctx.args.require("sys-watch-paths").value
+        if root
+    )
+    root = _watch_root(resolved, roots)
+    if roots and root is None:
+        if ctx.run_mode == "daemon":
+            notify.skip(ctx, "event_outside_watch_roots", target=resolved)
+        else:
+            notify.security_block(
+                ctx, reason="event_outside_watch_roots", role="event", target=resolved
+            )
+        return None
+    try:
+        info = os.lstat(ctx.path)
+    except (FileNotFoundError, NotADirectoryError):
+        notify.skip(ctx, "event_missing")
+        return None
+    except OSError as exc:
+        notify.operation_failed(
+            ctx, reason="event_stat_failed", target=ctx.path, error=exc
         )
         return None
-    repo_root = find_parent_git_repo(ctx.path)
-    if repo_root:
-        return canonical_path(repo_root)
-    return canonical_path(os.path.dirname(ctx.path))
+    if stat.S_ISLNK(info.st_mode) or (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        notify.skip(ctx, "symlink", target=resolved)
+        return None
+    directory_run = ctx.run_mode == "oneshot" and stat.S_ISDIR(info.st_mode)
+    if not directory_run and not stat.S_ISREG(info.st_mode):
+        notify.skip(ctx, "not_regular_file")
+        return None
+    return ArchiveEvent(resolved, roots, root)
 
 
 def source_allowed_root(
     ctx: Context,
-    *,
-    selector: str,
-    current_allowed_root: str,
-) -> str:
-    raw_selector = selector.strip()
-    if not raw_selector or raw_selector.startswith("~"):
-        return current_allowed_root
+    request: ArchiveRequest,
+    event: ArchiveEvent,
+) -> str | None:
+    selector = request.src_selector.strip()
+    if (
+        not selector
+        or selector.startswith("~")
+        or (not os.path.isabs(selector) and selector_has_parent_reference(selector))
+    ):
+        return event.allowed_root  # resolve_safe_selector reports invalid selectors.
 
-    expanded_selector = os.path.expanduser(raw_selector)
-    if not os.path.isabs(expanded_selector):
-        return current_allowed_root
+    source = canonical_path(os.path.join(event.base_dir, selector))
+    root = _watch_root(source, event.roots)
+    if ctx.run_mode == "daemon" and not request.force and event.roots:
+        if root is None:
+            notify.security_block(
+                ctx,
+                reason="outside_allowed_root",
+                role="src",
+                request=request,
+                target=source,
+                allowed_root=event.watch_root,
+            )
+            return None
+        if (
+            root != event.watch_root
+            and not ctx.args.require("archive-cross-watch-roots").value
+        ):
+            notify.skip(ctx, "different_watch_root", target=source, flag=request.flag)
+            return None
 
-    source_path = canonical_path(expanded_selector)
-    if path_is_inside(source_path, current_allowed_root):
-        return current_allowed_root
-
-    matching_roots = [
-        root
-        for root in configured_watch_roots(ctx)
-        if path_is_inside(source_path, root)
-    ]
-    if not matching_roots:
-        return current_allowed_root
-
-    repo_root = find_parent_git_repo(source_path)
-    if repo_root:
-        return canonical_path(repo_root)
-    return max(matching_roots, key=len)
+    if (
+        not os.path.isabs(selector)
+        or not root
+        or Path(source).is_relative_to(event.allowed_root)
+    ):
+        return event.allowed_root
+    return find_parent_git_repo(source) or root
 
 
 def archive_config_path(ctx: Context) -> str | None:
@@ -137,40 +180,28 @@ def event_base_dir(ctx: Context) -> str:
     return os.path.dirname(canonical_path(ctx.path))
 
 
-def source_flag_for_request(request: ArchiveRequest) -> str:
-    if request.route == "pair":
-        return "--archive-auto-pair"
-    if request.route == "local":
-        return "--archive-local" if request.force else "--archive-auto-local"
-    if request.route == "global":
-        return "--archive-global" if request.force else "--archive-auto-global"
-    return "--archive"
-
-
 def dest_flag_for_request(request: ArchiveRequest) -> str:
-    if request.route == "pair":
-        return "--archive-auto-pair"
-    if request.route == "local":
-        return "--archive-local" if request.force else "--archive-auto-local"
     if request.route == "global":
         return "--archive-global-dest-path"
-    return "--archive"
+    return request.flag
 
 
 def resolve_safe_selector(
     ctx: Context,
+    request: ArchiveRequest,
     *,
     selector: str,
     base_dir: str,
     allowed_root: str,
     role: str,
-    flag: str | None = None,
+    flag: str,
 ) -> str | None:
     raw_selector = selector.strip()
     if not raw_selector:
         notify.invalid_rule(
             ctx,
-            flag=flag or role,
+            flag=flag,
+            request=request,
             reason="empty_selector",
             role=role,
         )
@@ -179,6 +210,7 @@ def resolve_safe_selector(
         notify.security_block(
             ctx,
             reason="home_selector_rejected",
+            request=request,
             role=role,
             flag=flag,
             selector=raw_selector,
@@ -193,6 +225,7 @@ def resolve_safe_selector(
         notify.security_block(
             ctx,
             reason="parent_selector_rejected",
+            request=request,
             role=role,
             flag=flag,
             selector=raw_selector,
@@ -211,6 +244,7 @@ def resolve_safe_selector(
         notify.security_block(
             ctx,
             reason="symlink_path_rejected",
+            request=request,
             role=role,
             flag=flag,
             selector=raw_selector,
@@ -224,6 +258,7 @@ def resolve_safe_selector(
         notify.security_block(
             ctx,
             reason="outside_allowed_root",
+            request=request,
             role=role,
             flag=flag,
             selector=raw_selector,
@@ -243,11 +278,12 @@ def resolve_source_path(
 ) -> str | None:
     src_path = resolve_safe_selector(
         ctx,
+        request,
         selector=request.src_selector,
         base_dir=base_dir,
         allowed_root=allowed_root,
         role="src",
-        flag=source_flag_for_request(request),
+        flag=request.flag,
     )
     if not src_path:
         return None
@@ -256,7 +292,7 @@ def resolve_source_path(
             ctx,
             reason="config_path_rejected",
             role="src",
-            flag=source_flag_for_request(request),
+            request=request,
             target=src_path,
         )
         return None
@@ -302,6 +338,7 @@ def resolve_text_dest_path(
 
     dest_path = resolve_safe_selector(
         ctx,
+        request,
         selector=dest_selector,
         base_dir=dest_base_dir,
         allowed_root=allowed_root,
@@ -315,6 +352,7 @@ def resolve_text_dest_path(
             ctx,
             flag=dest_flag_for_request(request),
             reason="src_dest_same_path",
+            request=request,
             src=src_path,
             dest=dest_path,
         )
@@ -326,6 +364,7 @@ def resolve_text_dest_path(
             role="dest",
             flag=dest_flag_for_request(request),
             target=dest_path,
+            request=request,
         )
         return None
     return dest_path
@@ -357,6 +396,7 @@ def resolve_dest_dir(
 
     dest_dir = resolve_safe_selector(
         ctx,
+        request,
         selector=dest_selector,
         base_dir=dest_base_dir,
         allowed_root=allowed_root,
@@ -372,6 +412,7 @@ def resolve_dest_dir(
             role="dest_dir",
             flag=dest_flag_for_request(request),
             target=dest_dir,
+            request=request,
         )
         return None
     if os.path.exists(dest_dir):
@@ -379,6 +420,7 @@ def resolve_dest_dir(
             notify.security_block(
                 ctx,
                 reason="dest_dir_not_directory",
+                request=request,
                 role="dest_dir",
                 flag=dest_flag_for_request(request),
                 target=dest_dir,
@@ -392,6 +434,7 @@ def resolve_dest_dir(
         notify.operation_failed(
             ctx,
             reason="create_dest_dir_failed",
+            request=request,
             target=dest_dir,
         )
         return None
@@ -400,6 +443,7 @@ def resolve_dest_dir(
         notify.security_block(
             ctx,
             reason="dest_dir_not_directory",
+            request=request,
             role="dest_dir",
             flag=dest_flag_for_request(request),
             target=dest_dir,
@@ -411,6 +455,7 @@ def resolve_dest_dir(
             ctx,
             reason="outside_allowed_root",
             role="dest_dir",
+            request=request,
             flag=dest_flag_for_request(request),
             target=resolved_dir,
             allowed_root=allowed_root,
