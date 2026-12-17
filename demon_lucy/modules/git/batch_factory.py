@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from demon_lucy.lib.args.models import ParsedArgs
+from demon_lucy.lib.args.models import ArgSource, ParsedArgs
 from demon_lucy.modules.git.types import (
     GitPolicy,
     _RepoBatch,
@@ -14,7 +14,10 @@ def make_repo_batch(
     paths: list[str],
     args: ParsedArgs,
     environment: dict[str, str],
+    event_id: str = "",
+    changed_events: int = 1,
 ) -> _RepoBatch:
+    timeout = args.require("git-push-timeout-seconds")
     policy = GitPolicy(
         auto_merge_on_push=args.require("git-push-auto-merge").value,
         auto_set_upstream=args.require("git-upstream-auto-set").value,
@@ -43,7 +46,12 @@ def make_repo_batch(
         environment=environment,
         git_timeout_seconds=args.require("git-command-timeout-seconds").value,
         pull_timeout_seconds=args.require("git-pull-timeout-seconds").value,
-        push_timeout_seconds=args.require("git-push-timeout-seconds").value,
+        push_timeout_seconds=timeout.value,
+        adaptive_push_timeout=timeout.source is ArgSource.DEFAULT,
+        pack_threads=max(0, args.require("git-pack-threads").value),
+        push_nice=min(19, max(0, args.require("git-push-nice").value)),
+        event_id=event_id,
+        changed_events=changed_events,
         sync_retry_window_seconds=args.require("git-sync-retry-window-seconds").value,
         sync_retry_backoff_start_seconds=args.require(
             "git-sync-retry-backoff-start-seconds"

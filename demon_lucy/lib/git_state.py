@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import errno
 import logging
 import os
+import secrets
+import stat
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import BinaryIO
 
 from demon_lucy.lib.logfmt import log_record
 from demon_lucy.lib.operating_system import OperatingSystem
@@ -50,9 +56,10 @@ def locked_git_repo(
                 )
             )
             continue
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise GitRepoBusyError(f"repository is busy: {repo_root}")
-        time.sleep(max(0.01, retry_sleep_seconds))
+        time.sleep(min(remaining, max(0.01, retry_sleep_seconds)))
     try:
         yield
     finally:
@@ -119,27 +126,32 @@ def repo_process_lock_path(repo_root: str) -> str | None:
     return os.path.join(git_dir, REPO_PROCESS_LOCK_FILE_NAME)
 
 
+def _read_owner(lock: BinaryIO) -> tuple[int | None, bytes, bool]:
+    fields = dict(
+        line.split(b"=", 1) for line in lock.read(1024).splitlines() if b"=" in line
+    )
+    try:
+        pid = int(fields.get(b"pid", b""))
+    except ValueError:
+        pid = None
+    if pid is not None and not 0 < pid <= 0xFFFFFFFF:
+        pid = None
+    return pid, fields.get(b"token", b""), fields.get(b"flock") == b"1"
+
+
 def lock_owner_pid(lock_path: str) -> int | None:
     try:
-        with open(lock_path, "r", encoding="utf-8") as lock_file:
-            for raw_line in lock_file:
-                line = raw_line.strip()
-                if not line.startswith("pid="):
-                    continue
-                pid_text = line.split("=", 1)[1].strip()
-                if not pid_text:
-                    return None
-                return int(pid_text)
-    except (FileNotFoundError, OSError, ValueError):
+        with open(lock_path, "rb") as lock:
+            return _read_owner(lock)[0]
+    except OSError:
         return None
-    return None
 
 
 def _posix_pid_is_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
         return True
-    except ProcessLookupError:
+    except (OverflowError, ProcessLookupError):
         return False
     except PermissionError:
         return True
@@ -201,6 +213,42 @@ def pid_is_alive(pid: int, *, operating_system: OperatingSystem) -> bool:
     return _posix_pid_is_alive(pid)
 
 
+def _take_advisory_lock(lock: BinaryIO) -> bool:
+    """Keep the descriptor locked for the owner's lifetime when supported.
+
+    An occupied lock raises BlockingIOError. Platforms or filesystems without
+    flock retain the existing exclusive-create and PID protocol.
+    """
+    if os.name != "posix":
+        return False
+    import fcntl
+
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+            return False
+        raise
+    return True
+
+
+def _same_lock(lock_path: str, lock: BinaryIO) -> bool:
+    try:
+        return os.path.samestat(os.fstat(lock.fileno()), os.lstat(lock_path))
+    except FileNotFoundError:
+        return False
+
+
+def _unlink_lock(lock_path: str, lock: BinaryIO) -> bool:
+    # Another cleaner may already have replaced this directory entry.
+    if not _same_lock(lock_path, lock):
+        return False
+    if os.name == "nt":
+        lock.close()
+    os.unlink(lock_path)
+    return True
+
+
 def remove_stale_repo_process_lock(
     lock_path: str,
     *,
@@ -210,32 +258,32 @@ def remove_stale_repo_process_lock(
     on_removed: Callable[[str, float, int | None], None] | None = None,
 ) -> bool:
     try:
-        lock_mtime_seconds = os.path.getmtime(lock_path)
-    except FileNotFoundError:
-        return False
+        info = os.lstat(lock_path)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        # A creator needs time to acquire its descriptor lock and publish its
+        # identity. In particular, zero-wait readers must not race an empty file.
+        if not info.st_size and time.time() - info.st_mtime < 0.1:
+            return False
+        with open(lock_path, "rb") as lock:
+            acquired = _take_advisory_lock(lock)
+            owner_pid, _, used_flock = _read_owner(lock)
+            age = max(0.0, time.time() - os.fstat(lock.fileno()).st_mtime)
+            # A successful flock on a file published by a flock owner proves
+            # that the old descriptor closed, even if its PID was recycled.
+            if not (acquired and used_flock):
+                if owner_pid is not None:
+                    if pid_is_alive(owner_pid, operating_system=operating_system):
+                        return False
+                elif age < min(stale_seconds, wait_timeout_seconds):
+                    return False
+            if not _unlink_lock(lock_path, lock):
+                return False
     except OSError:
+        # Busy owners, concurrent cleanup and inaccessible metadata are quiet.
         return False
-
-    lock_age_seconds = max(0.0, time.time() - lock_mtime_seconds)
-    owner_pid = lock_owner_pid(lock_path)
-    stale_by_pid = owner_pid is not None and not pid_is_alive(
-        owner_pid,
-        operating_system=operating_system,
-    )
-    stale_by_age = lock_age_seconds >= stale_seconds
-    stale_legacy_no_pid = owner_pid is None and lock_age_seconds >= wait_timeout_seconds
-    if not stale_by_pid and not stale_by_age and not stale_legacy_no_pid:
-        return False
-
-    try:
-        os.remove(lock_path)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return False
-
     if on_removed is not None:
-        on_removed(lock_path, lock_age_seconds, owner_pid)
+        on_removed(lock_path, age, owner_pid)
     return True
 
 
@@ -252,37 +300,76 @@ def repo_process_lock_is_active(
         return False
     if not os.path.exists(lock_path):
         return False
-    if remove_stale_repo_process_lock(
+    remove_stale_repo_process_lock(
         lock_path,
         wait_timeout_seconds=wait_timeout_seconds,
         stale_seconds=stale_seconds,
         operating_system=operating_system,
         on_removed=on_stale_removed,
-    ):
-        return False
+    )
     return os.path.exists(lock_path)
 
 
+@dataclass
+class _OwnedLock:
+    file: BinaryIO
+    token: bytes
+    pid: int
+
+    def __del__(self) -> None:
+        # A thread exiting without the normal finally block must not leave a
+        # live advisory lock on behalf of the whole long-running daemon.
+        self.file.close()
+
+
+class _ThreadLocks(threading.local):
+    def __init__(self) -> None:
+        self.owned: dict[str, _OwnedLock] = {}
+
+
+_locks = _ThreadLocks()
+
+
 def try_create_repo_process_lock(lock_path: str) -> bool:
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    """Acquire on this thread. The descriptor closes on release or thread exit."""
     try:
-        fd = os.open(lock_path, flags, 0o644)
+        lock = open(lock_path, "x+b")
     except FileExistsError:
         return False
 
     try:
-        payload = f"pid={os.getpid()}\ncreated_ts={int(time.time())}\n"
-        os.write(fd, payload.encode("utf-8", errors="replace"))
-    finally:
-        os.close(fd)
+        try:
+            advisory = _take_advisory_lock(lock)
+        except BlockingIOError:
+            # A cleaner won the short race between creation and publication.
+            lock.close()
+            return False
+        if not _same_lock(lock_path, lock):
+            lock.close()
+            return False
+        token = secrets.token_hex(16).encode("ascii")
+        pid = os.getpid()
+        header = f"pid={pid}\ncreated_ts={int(time.time())}\nflock={int(advisory)}\n"
+        lock.write(header.encode("ascii") + b"token=" + token + b"\n")
+        lock.flush()
+        _locks.owned[lock_path] = _OwnedLock(lock, token, pid)
+    except BaseException:
+        with lock:
+            _unlink_lock(lock_path, lock)
+        raise
     return True
 
 
 def release_repo_process_lock(lock_path: str) -> bool:
+    owner = _locks.owned.pop(lock_path, None)
+    if owner is None:
+        return not os.path.lexists(lock_path)
     try:
-        os.remove(lock_path)
-    except FileNotFoundError:
-        return True
+        with owner.file as lock:
+            lock.seek(0)
+            pid, token, _ = _read_owner(lock)
+            if owner.pid != os.getpid() or pid != owner.pid or token != owner.token:
+                return False
+            return _unlink_lock(lock_path, lock) or not os.path.lexists(lock_path)
     except OSError:
         return False
-    return True

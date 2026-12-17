@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import codecs
+import re
 from typing import Optional
 
 from demon_lucy.modules.git.types import PathLike
@@ -17,6 +18,11 @@ _DEFAULT_NETWORK_ERROR_MARKERS = (
     "connection refused",
     "connection reset by peer",
     "connection reset",
+    "connection closed by",
+    "could not resolve hostname",
+    "remote end hung up unexpectedly",
+    "unexpected disconnect",
+    "broken pipe",
     "kex_exchange_identification",
 )
 
@@ -65,16 +71,16 @@ def format_path_for_commit_message(path_text: str) -> str:
 
 
 def push_rejected_needs_pull(output_text: str) -> bool:
-    output_lower = (output_text or "").lower()
-    indicators = [
-        "non-fast-forward",
-        "fetch first",
-        "failed to push some refs",
-        "remote contains work",
-        "updates were rejected",
-        "rejected",
-    ]
-    return any(indicator in output_lower for indicator in indicators)
+    """Match positive evidence of a remote update, including mid-push races."""
+    return bool(
+        re.search(
+            r"non-fast-forward|fetch first|remote contains work|"
+            r"incorrect old value provided|"
+            r"cannot lock ref [^\r\n]+: is at [0-9a-f]+ but expected [0-9a-f]+",
+            output_text,
+            re.IGNORECASE,
+        )
+    )
 
 
 def failure_looks_like_network_issue(

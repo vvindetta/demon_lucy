@@ -18,6 +18,7 @@ from demon_lucy.modules.abstract_module import (
 )
 from demon_lucy.modules.git.config import GIT_TEMPLATE
 from demon_lucy.modules.git.helpers import to_str
+from demon_lucy.modules.git.scheduler import Scheduler
 from demon_lucy.modules.git.worker import process_event
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,9 @@ class Git(AbstractModule):
     priority: int = 50
 
     template: Template = GIT_TEMPLATE
+
+    def __init__(self) -> None:
+        self.scheduler = Scheduler()
 
     def opened(self, ctx: Context, system: System) -> ModuleResult | None:
         ctx_path = abs_expand_path(to_str(ctx.path))
@@ -72,6 +76,7 @@ class Git(AbstractModule):
             args=ctx.args,
             operating_system=system.operating_system,
             run_in_background=ctx.run_mode != "oneshot",
+            event_id=ctx.event_id,
         )
         return None
 
@@ -131,5 +136,6 @@ class Git(AbstractModule):
             args=ctx.args,
             operating_system=system.operating_system,
             run_in_background=ctx.run_mode != "oneshot",
+            event_id=ctx.event_id,
         )
         return None

@@ -49,4 +49,9 @@ class _RepoBatch:
     sync_retry_window_seconds: float
     sync_retry_backoff_start_seconds: float
     sync_retry_backoff_max_seconds: float
+    pack_threads: int
+    push_nice: int
+    adaptive_push_timeout: bool
+    event_id: str = ""
+    changed_events: int = 1
     policy: GitPolicy = field(default_factory=GitPolicy)

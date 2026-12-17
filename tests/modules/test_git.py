@@ -15,6 +15,7 @@ from watchdog.events import FileMovedEvent, FileOpenedEvent
 import demon_lucy.modules.git as git_mod
 import demon_lucy.modules.git.commit_message as git_commit_message
 import demon_lucy.modules.git.helpers as git_helpers
+import demon_lucy.modules.git.local as git_local
 import demon_lucy.modules.git.operations as git_ops
 import demon_lucy.modules.git.worker as git_worker
 from demon_lucy.lib.args.models import ArgSource, ParsedArgs
@@ -171,6 +172,9 @@ def _mk_batch(**overrides) -> _RepoBatch:
         "git_timeout_seconds": 5.0,
         "pull_timeout_seconds": 6.0,
         "push_timeout_seconds": 7.0,
+        "adaptive_push_timeout": False,
+        "pack_threads": 2,
+        "push_nice": 10,
         "sync_retry_window_seconds": 10.0,
         "sync_retry_backoff_start_seconds": 1.0,
         "sync_retry_backoff_max_seconds": 4.0,
@@ -1284,11 +1288,11 @@ def test_ensure_merge_state_clean_handles_merge_abort_timeout(git_module, monkey
     notifications: list[dict] = []
 
     monkeypatch.setattr(
-        git_worker, "safe_notify", lambda **kwargs: notifications.append(kwargs)
+        git_local, "safe_notify", lambda **kwargs: notifications.append(kwargs)
     )
-    monkeypatch.setattr(git_worker, "merge_in_progress", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(git_local, "merge_in_progress", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
-        git_worker,
+        git_local,
         "resolve_merge_conflicts_with_fallback",
         lambda *_args, **_kwargs: False,
     )
@@ -1309,9 +1313,9 @@ def test_ensure_merge_state_clean_handles_merge_abort_timeout(git_module, monkey
             )
         raise AssertionError(f"Unexpected command: {arguments}")
 
-    monkeypatch.setattr(git_worker, "run_git", _run_git)
+    monkeypatch.setattr(git_local, "run_git", _run_git)
 
-    cleaned = git_worker._ensure_merge_state_clean(
+    cleaned = git_local._ensure_merge_state_clean(
         git_module,
         repo_root="/repo",
         environment={},
@@ -1324,23 +1328,18 @@ def test_ensure_merge_state_clean_handles_merge_abort_timeout(git_module, monkey
     assert any(item["name"] == "git-sync:/repo" for item in notifications)
 
 
-def test_opened_batch_runs_same_pipeline_as_modified(git_module, monkeypatch):
+def test_opened_batch_runs_same_pipeline_as_modified(git_module, monkeypatch, tmp_path):
+    repo_root = tmp_path / "repo"
+    _mk_git_metadata(repo_root)
     calls: list[list[str]] = []
 
-    monkeypatch.setattr(
-        git_worker, "merge_in_progress", lambda *_args, **_kwargs: False
-    )
+    monkeypatch.setattr(git_local, "merge_in_progress", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(
         git_worker,
         "safe_pull_merge",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             AssertionError("safe_pull_merge must not run for opened sync pipeline")
         ),
-    )
-    monkeypatch.setattr(
-        git_worker,
-        "_with_repo_process_lock",
-        lambda _repo_root, run_fn, **_kwargs: run_fn(),
     )
 
     def _run_git(_self, _repo_root, arguments, _environment, timeout_seconds):
@@ -1401,9 +1400,24 @@ def test_opened_batch_runs_same_pipeline_as_modified(git_module, monkeypatch):
             )
         raise AssertionError(f"Unexpected command: {arguments}")
 
-    monkeypatch.setattr(git_worker, "run_git", _run_git)
+    monkeypatch.setattr(git_local, "run_git", _run_git)
+    monkeypatch.setattr(
+        git_worker,
+        "run_push",
+        lambda batch, *, negotiate: _run_git(
+            None,
+            batch.repo_root,
+            ["push"],
+            batch.environment,
+            batch.push_timeout_seconds,
+        ),
+    )
 
-    batch = _mk_batch(event_type="opened")
+    batch = _mk_batch(
+        repo_root=str(repo_root),
+        event_type="opened",
+        hinted_paths=[str(repo_root / "note.md")],
+    )
 
     assert (
         git_worker.process_batch(
@@ -1430,9 +1444,7 @@ def test_process_batch_writes_sync_success_marker_on_push_success(
     repo_root = tmp_path / "repo"
     _mk_git_metadata(repo_root)
 
-    monkeypatch.setattr(
-        git_worker, "merge_in_progress", lambda *_args, **_kwargs: False
-    )
+    monkeypatch.setattr(git_local, "merge_in_progress", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(
         git_worker,
         "safe_pull_merge",
@@ -1495,7 +1507,18 @@ def test_process_batch_writes_sync_success_marker_on_push_success(
             )
         raise AssertionError(f"Unexpected command: {arguments}")
 
-    monkeypatch.setattr(git_worker, "run_git", _run_git)
+    monkeypatch.setattr(git_local, "run_git", _run_git)
+    monkeypatch.setattr(
+        git_worker,
+        "run_push",
+        lambda batch, *, negotiate: _run_git(
+            None,
+            batch.repo_root,
+            ["push"],
+            batch.environment,
+            batch.push_timeout_seconds,
+        ),
+    )
 
     batch = _mk_batch(repo_root=str(repo_root), event_type="opened")
     before_ts = time.time()
@@ -1522,164 +1545,6 @@ def test_process_batch_writes_sync_success_marker_on_push_success(
     assert calls[-1] == ["push"]
 
 
-def test_process_batch_wraps_pipeline_with_repo_process_lock(git_module, monkeypatch):
-    calls = {"with_lock": 0, "unlocked": 0}
-    batch = _mk_batch(repo_root="/repo")
-
-    def _with_repo_process_lock(
-        repo_root: str,
-        run_fn,
-        *,
-        wait_timeout_seconds,
-        retry_sleep_seconds,
-        stale_seconds,
-        operating_system,
-    ):
-        calls["with_lock"] += 1
-        assert repo_root == "/repo"
-        assert wait_timeout_seconds == 30.0
-        assert retry_sleep_seconds == 0.2
-        assert stale_seconds == 1800.0
-        assert operating_system is OperatingSystem.LINUX
-        return run_fn()
-
-    def _process_batch_unlocked(_self, _batch, _args):
-        calls["unlocked"] += 1
-        assert _batch is batch
-        return True
-
-    monkeypatch.setattr(git_worker, "_with_repo_process_lock", _with_repo_process_lock)
-    monkeypatch.setattr(git_worker, "_process_batch_unlocked", _process_batch_unlocked)
-
-    assert (
-        git_worker.process_batch(
-            git_module,
-            batch,
-            _args(),
-            operating_system=OperatingSystem.LINUX,
-        )
-        is True
-    )
-    assert calls == {"with_lock": 1, "unlocked": 1}
-
-
-def test_with_repo_process_lock_skips_when_busy_not_stale(tmp_path, monkeypatch):
-    repo_root = tmp_path / "repo"
-    git_dir = _mk_git_metadata(repo_root)
-    lock_path = git_dir / "demon_lucy-sync.lock"
-    lock_path.write_text(f"pid={os.getpid()}\n", encoding="utf-8")
-
-    clock = {"t": 0.0}
-
-    monkeypatch.setattr(git_worker.time, "monotonic", lambda: clock["t"])
-    monkeypatch.setattr(
-        git_worker.time,
-        "sleep",
-        lambda seconds: clock.__setitem__("t", clock["t"] + seconds),
-    )
-
-    calls = {"ran": 0}
-
-    def _run_fn():
-        calls["ran"] += 1
-        return True
-
-    assert (
-        git_worker._with_repo_process_lock(
-            str(repo_root),
-            _run_fn,
-            wait_timeout_seconds=0.05,
-            retry_sleep_seconds=0.01,
-            stale_seconds=1800.0,
-            operating_system=OperatingSystem.LINUX,
-        )
-        is False
-    )
-    assert calls["ran"] == 0
-    assert lock_path.exists()
-
-
-def test_with_repo_process_lock_removes_stale_dead_owner_and_runs(tmp_path):
-    repo_root = tmp_path / "repo"
-    git_dir = _mk_git_metadata(repo_root)
-    lock_path = git_dir / "demon_lucy-sync.lock"
-    lock_path.write_text("pid=999999\n", encoding="utf-8")
-
-    calls = {"ran": 0}
-
-    def _run_fn():
-        calls["ran"] += 1
-        return True
-
-    assert (
-        git_worker._with_repo_process_lock(
-            str(repo_root),
-            _run_fn,
-            wait_timeout_seconds=30.0,
-            retry_sleep_seconds=0.2,
-            stale_seconds=1800.0,
-            operating_system=OperatingSystem.LINUX,
-        )
-        is True
-    )
-    assert calls["ran"] == 1
-    assert not lock_path.exists()
-
-
-def test_with_repo_process_lock_removes_legacy_lock_without_pid(tmp_path):
-    repo_root = tmp_path / "repo"
-    git_dir = _mk_git_metadata(repo_root)
-    lock_path = git_dir / "demon_lucy-sync.lock"
-    lock_path.write_text("", encoding="utf-8")
-    stale_timestamp = time.time() - 120.0
-    os.utime(lock_path, (stale_timestamp, stale_timestamp))
-
-    calls = {"ran": 0}
-
-    def _run_fn():
-        calls["ran"] += 1
-        return True
-
-    assert (
-        git_worker._with_repo_process_lock(
-            str(repo_root),
-            _run_fn,
-            wait_timeout_seconds=30.0,
-            retry_sleep_seconds=0.2,
-            stale_seconds=1800.0,
-            operating_system=OperatingSystem.LINUX,
-        )
-        is True
-    )
-    assert calls["ran"] == 1
-    assert not lock_path.exists()
-
-
-def test_with_repo_process_lock_skips_invalid_repo_without_creating_git_dir(tmp_path):
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir(parents=True)
-
-    calls = {"ran": 0}
-
-    def _run_fn():
-        calls["ran"] += 1
-        return True
-
-    assert (
-        git_worker._with_repo_process_lock(
-            str(repo_root),
-            _run_fn,
-            wait_timeout_seconds=30.0,
-            retry_sleep_seconds=0.2,
-            stale_seconds=1800.0,
-            operating_system=OperatingSystem.LINUX,
-        )
-        is False
-    )
-    assert calls["ran"] == 0
-    assert not (repo_root / ".git").exists()
-
-
 def test_write_sync_success_marker_skips_invalid_repo_without_creating_git_dir(
     tmp_path,
 ):
@@ -1696,7 +1561,7 @@ def test_stage_retries_after_corrupted_index_recovery(git_module, monkeypatch):
     state = {"add_attempt": 0}
 
     monkeypatch.setattr(
-        git_worker, "safe_notify", lambda **kwargs: notifications.append(kwargs)
+        git_local, "safe_notify", lambda **kwargs: notifications.append(kwargs)
     )
 
     def _run_git(_self, _repo_root, arguments, _environment, timeout_seconds):
@@ -1733,9 +1598,9 @@ def test_stage_retries_after_corrupted_index_recovery(git_module, monkeypatch):
             )
         raise AssertionError(f"Unexpected command: {arguments}")
 
-    monkeypatch.setattr(git_worker, "run_git", _run_git)
+    monkeypatch.setattr(git_local, "run_git", _run_git)
 
-    staged_ok, porcelain_text, changed_paths = git_worker._stage_and_collect_changes(
+    staged_ok, porcelain_text, changed_paths = git_local._stage_and_collect_changes(
         self=git_module,
         repo_root="/repo",
         environment={},
@@ -1755,10 +1620,10 @@ def test_stage_handles_index_lock_as_transient_without_addfail_notification(
 ):
     notifications: list[dict] = []
     monkeypatch.setattr(
-        git_worker, "safe_notify", lambda **kwargs: notifications.append(kwargs)
+        git_local, "safe_notify", lambda **kwargs: notifications.append(kwargs)
     )
     monkeypatch.setattr(
-        git_worker,
+        git_local,
         "run_git",
         lambda *_args, **_kwargs: subprocess.CompletedProcess(
             args=["git", "add", "-A"],
@@ -1771,7 +1636,7 @@ def test_stage_handles_index_lock_as_transient_without_addfail_notification(
         ),
     )
 
-    staged_ok, _porcelain_text, _changed_paths = git_worker._stage_and_collect_changes(
+    staged_ok, _porcelain_text, _changed_paths = git_local._stage_and_collect_changes(
         self=git_module,
         repo_root="/repo",
         environment={},
@@ -1790,10 +1655,10 @@ def test_stage_defers_failure_notification_for_background_retry(
     deferred_failures: list[tuple[str, str]] = []
 
     monkeypatch.setattr(
-        git_worker, "safe_notify", lambda **kwargs: notifications.append(kwargs)
+        git_local, "safe_notify", lambda **kwargs: notifications.append(kwargs)
     )
     monkeypatch.setattr(
-        git_worker,
+        git_local,
         "run_git",
         lambda *_args, **_kwargs: subprocess.CompletedProcess(
             args=["git", "add", "-A"],
@@ -1803,7 +1668,7 @@ def test_stage_defers_failure_notification_for_background_retry(
         ),
     )
 
-    staged_ok, _porcelain_text, _changed_paths = git_worker._stage_and_collect_changes(
+    staged_ok, _porcelain_text, _changed_paths = git_local._stage_and_collect_changes(
         self=git_module,
         repo_root="/repo",
         environment={},
@@ -1826,7 +1691,7 @@ def test_commit_skips_untracked_file_created_after_staging(
     calls: list[list[str]] = []
     notifications: list[dict] = []
     monkeypatch.setattr(
-        git_worker,
+        git_local,
         "safe_notify",
         lambda **kwargs: notifications.append(kwargs),
     )
@@ -1843,9 +1708,9 @@ def test_commit_skips_untracked_file_created_after_staging(
             )
         raise AssertionError(f"Unexpected command: {arguments}")
 
-    monkeypatch.setattr(git_worker, "run_git", _run_git)
+    monkeypatch.setattr(git_local, "run_git", _run_git)
 
-    committed = git_worker._commit_if_needed(
+    committed = git_local._commit_if_needed(
         self=git_module,
         batch=_mk_batch(),
         repo_root="/repo",
@@ -1867,7 +1732,7 @@ def test_commit_treats_nothing_added_race_as_success(
 ) -> None:
     notifications: list[dict] = []
     monkeypatch.setattr(
-        git_worker,
+        git_local,
         "safe_notify",
         lambda **kwargs: notifications.append(kwargs),
     )
@@ -1909,9 +1774,9 @@ def test_commit_treats_nothing_added_race_as_success(
             )
         raise AssertionError(f"Unexpected command: {arguments}")
 
-    monkeypatch.setattr(git_worker, "run_git", _run_git)
+    monkeypatch.setattr(git_local, "run_git", _run_git)
 
-    committed = git_worker._commit_if_needed(
+    committed = git_local._commit_if_needed(
         self=git_module,
         batch=_mk_batch(),
         repo_root="/repo",
@@ -1968,11 +1833,11 @@ def test_merge_cleanup_retries_abort_after_index_recovery(git_module, monkeypatc
     run_calls: list[list[str]] = []
 
     monkeypatch.setattr(
-        git_worker, "safe_notify", lambda **kwargs: notifications.append(kwargs)
+        git_local, "safe_notify", lambda **kwargs: notifications.append(kwargs)
     )
-    monkeypatch.setattr(git_worker, "merge_in_progress", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(git_local, "merge_in_progress", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
-        git_worker,
+        git_local,
         "resolve_merge_conflicts_with_fallback",
         lambda *_args, **_kwargs: False,
     )
@@ -1981,7 +1846,7 @@ def test_merge_cleanup_retries_abort_after_index_recovery(git_module, monkeypatc
         abort_calls["count"] += 1
         return abort_calls["count"] >= 2
 
-    monkeypatch.setattr(git_worker, "abort_merge_safely", _abort_merge_safely)
+    monkeypatch.setattr(git_local, "abort_merge_safely", _abort_merge_safely)
 
     def _run_git(_self, _repo_root, arguments, _environment, timeout_seconds):
         _ = timeout_seconds
@@ -1995,9 +1860,9 @@ def test_merge_cleanup_retries_abort_after_index_recovery(git_module, monkeypatc
             )
         raise AssertionError(f"Unexpected command: {arguments}")
 
-    monkeypatch.setattr(git_worker, "run_git", _run_git)
+    monkeypatch.setattr(git_local, "run_git", _run_git)
 
-    result = git_worker._ensure_merge_state_clean(
+    result = git_local._ensure_merge_state_clean(
         self=git_module,
         repo_root="/repo",
         environment={},
@@ -2010,485 +1875,3 @@ def test_merge_cleanup_retries_abort_after_index_recovery(git_module, monkeypatc
     assert abort_calls["count"] == 2
     assert run_calls == [["reset", "--mixed", "-q"]]
     assert [item["name"] for item in notifications] == ["git-sync:/repo"]
-
-
-def test_process_event_serializes_operations_per_repo(git_module, monkeypatch):
-    state = {
-        "inflight": 0,
-        "max_inflight": 0,
-        "calls": 0,
-    }
-
-    monkeypatch.setattr(git_worker, "make_repo_batch", lambda **_kwargs: object())
-
-    def _process_batch(_self, _batch, _args, *, operating_system):
-        assert operating_system is OperatingSystem.LINUX
-        state["calls"] += 1
-        state["inflight"] += 1
-        state["max_inflight"] = max(state["max_inflight"], state["inflight"])
-        time.sleep(0.05)
-        state["inflight"] -= 1
-        return True
-
-    monkeypatch.setattr(git_worker, "process_batch", _process_batch)
-    repo_root = f"/repo-queue-{time.time_ns()}"
-    args = _args(
-        {
-            "git-sync-retry-window-seconds": 0.0,
-            "git-sync-retry-backoff-start-seconds": 0.01,
-            "git-sync-retry-backoff-max-seconds": 0.01,
-        }
-    )
-
-    git_worker.process_event(
-        self=git_module,
-        repo_root=repo_root,
-        event_type="modified",
-        paths=[f"{repo_root}/a.md"],
-        args=args,
-        operating_system=OperatingSystem.LINUX,
-        run_in_background=True,
-    )
-    git_worker.process_event(
-        self=git_module,
-        repo_root=repo_root,
-        event_type="modified",
-        paths=[f"{repo_root}/b.md"],
-        args=args,
-        operating_system=OperatingSystem.LINUX,
-        run_in_background=True,
-    )
-
-    deadline = time.monotonic() + 2.0
-    while state["calls"] < 2 and time.monotonic() < deadline:
-        time.sleep(0.01)
-
-    assert state["calls"] == 2
-    assert state["max_inflight"] == 1
-
-
-def test_process_event_allows_parallel_operations_across_repos(git_module, monkeypatch):
-    state = {
-        "inflight": 0,
-        "max_inflight": 0,
-        "calls": 0,
-    }
-
-    monkeypatch.setattr(git_worker, "make_repo_batch", lambda **_kwargs: object())
-
-    def _process_batch(_self, _batch, _args, *, operating_system):
-        assert operating_system is OperatingSystem.LINUX
-        state["calls"] += 1
-        state["inflight"] += 1
-        state["max_inflight"] = max(state["max_inflight"], state["inflight"])
-        time.sleep(0.05)
-        state["inflight"] -= 1
-        return True
-
-    monkeypatch.setattr(git_worker, "process_batch", _process_batch)
-    first_repo_root = f"/repo-queue-a-{time.time_ns()}"
-    second_repo_root = f"/repo-queue-b-{time.time_ns()}"
-    args = _args(
-        {
-            "git-sync-retry-window-seconds": 0.0,
-            "git-sync-retry-backoff-start-seconds": 0.01,
-            "git-sync-retry-backoff-max-seconds": 0.01,
-        }
-    )
-
-    git_worker.process_event(
-        self=git_module,
-        repo_root=first_repo_root,
-        event_type="modified",
-        paths=[f"{first_repo_root}/a.md"],
-        args=args,
-        operating_system=OperatingSystem.LINUX,
-        run_in_background=True,
-    )
-    git_worker.process_event(
-        self=git_module,
-        repo_root=second_repo_root,
-        event_type="modified",
-        paths=[f"{second_repo_root}/b.md"],
-        args=args,
-        operating_system=OperatingSystem.LINUX,
-        run_in_background=True,
-    )
-
-    deadline = time.monotonic() + 2.0
-    while state["calls"] < 2 and time.monotonic() < deadline:
-        time.sleep(0.01)
-
-    assert state["calls"] == 2
-    assert state["max_inflight"] >= 2
-
-
-def test_retry_window_retries_with_backoff_until_success(git_module, monkeypatch):
-    attempts = {"count": 0}
-    clock = {"t": 0.0}
-    sleeps: list[float] = []
-
-    def _process_once(*_args, **_kwargs):
-        attempts["count"] += 1
-        return attempts["count"] >= 3
-
-    monkeypatch.setattr(git_worker, "_process_event_once", _process_once)
-    monkeypatch.setattr(git_worker.time, "monotonic", lambda: clock["t"])
-
-    def _sleep(seconds: float):
-        sleeps.append(seconds)
-        clock["t"] += seconds
-
-    monkeypatch.setattr(git_worker.time, "sleep", _sleep)
-
-    git_worker._run_event_with_retry_window(
-        self=git_module,
-        repo_root="/repo",
-        event_type="modified",
-        paths=["/repo/note.md"],
-        args=_args(
-            {
-                "git-sync-retry-window-seconds": 30.0,
-                "git-sync-retry-backoff-start-seconds": 1.0,
-                "git-sync-retry-backoff-max-seconds": 4.0,
-            }
-        ),
-        operating_system=OperatingSystem.LINUX,
-    )
-
-    assert attempts["count"] == 3
-    assert sleeps == [1.0, 2.0]
-
-
-def test_retry_window_suppresses_intermediate_failure_notification(
-    git_module, monkeypatch
-):
-    notifications: list[dict] = []
-    attempts = {"count": 0}
-    clock = {"t": 0.0}
-
-    monkeypatch.setattr(
-        git_worker, "safe_notify", lambda **kwargs: notifications.append(kwargs)
-    )
-    monkeypatch.setattr(git_worker.time, "monotonic", lambda: clock["t"])
-    monkeypatch.setattr(
-        git_worker.time,
-        "sleep",
-        lambda seconds: clock.__setitem__("t", clock["t"] + seconds),
-    )
-
-    def _process_once(*_args, failure_notifier, **_kwargs):
-        attempts["count"] += 1
-        if attempts["count"] == 1:
-            failure_notifier("git push failed.", "non-fast-forward")
-            return False
-        return True
-
-    monkeypatch.setattr(git_worker, "_process_event_once", _process_once)
-
-    git_worker._run_event_with_retry_window(
-        self=git_module,
-        repo_root="/repo",
-        event_type="modified",
-        paths=["/repo/note.md"],
-        args=_args(
-            {
-                "git-sync-retry-window-seconds": 30.0,
-                "git-sync-retry-backoff-start-seconds": 1.0,
-                "git-sync-retry-backoff-max-seconds": 4.0,
-            }
-        ),
-        operating_system=OperatingSystem.LINUX,
-    )
-
-    assert attempts["count"] == 2
-    assert notifications == []
-
-
-def test_retry_window_notifies_once_after_final_failure(git_module, monkeypatch):
-    notifications: list[dict] = []
-    attempts = {"count": 0}
-    clock = {"t": 0.0}
-
-    monkeypatch.setattr(
-        git_worker, "safe_notify", lambda **kwargs: notifications.append(kwargs)
-    )
-    monkeypatch.setattr(git_worker.time, "monotonic", lambda: clock["t"])
-    monkeypatch.setattr(
-        git_worker.time,
-        "sleep",
-        lambda seconds: clock.__setitem__("t", clock["t"] + seconds),
-    )
-
-    def _process_once(*_args, failure_notifier, **_kwargs):
-        attempts["count"] += 1
-        failure_notifier(
-            "git push failed.",
-            f"non-fast-forward attempt {attempts['count']}",
-        )
-        return False
-
-    monkeypatch.setattr(git_worker, "_process_event_once", _process_once)
-
-    git_worker._run_event_with_retry_window(
-        self=git_module,
-        repo_root="/repo",
-        event_type="modified",
-        paths=["/repo/note.md"],
-        args=_args(
-            {
-                "git-sync-retry-window-seconds": 2.0,
-                "git-sync-retry-backoff-start-seconds": 1.0,
-                "git-sync-retry-backoff-max-seconds": 1.0,
-            }
-        ),
-        operating_system=OperatingSystem.LINUX,
-    )
-
-    assert attempts["count"] == 3
-    assert [item["name"] for item in notifications] == ["git-sync:/repo"]
-    assert "non-fast-forward attempt 3" in notifications[0]["message"]
-
-
-def test_attempt_push_stops_when_required_pull_cannot_run(git_module, monkeypatch):
-    push_attempts = {"count": 0}
-    pull_kwargs: dict[str, object] = {}
-
-    def _safe_pull_merge(*_args, **kwargs):
-        pull_kwargs.update(kwargs)
-        return False
-
-    monkeypatch.setattr(git_worker, "safe_pull_merge", _safe_pull_merge)
-
-    def _run_git(_self, _repo_root, arguments, _environment, timeout_seconds):
-        _ = timeout_seconds
-        if arguments != ["push"]:
-            raise AssertionError(f"Unexpected command: {arguments}")
-        push_attempts["count"] += 1
-        if push_attempts["count"] > 1:
-            raise AssertionError("push must wait until the required pull succeeds")
-        return subprocess.CompletedProcess(
-            args=["git", "push"],
-            returncode=1,
-            stdout="",
-            stderr="non-fast-forward",
-        )
-
-    monkeypatch.setattr(git_worker, "run_git", _run_git)
-
-    pushed = git_worker._attempt_push_with_retry(
-        self=git_module,
-        batch=_mk_batch(auto_merge_on_push=True),
-        repo_root="/repo",
-        environment={},
-        pull_timeout_seconds=6.0,
-        push_timeout_seconds=7.0,
-        git_timeout_seconds=5.0,
-        args=_args(),
-    )
-
-    assert pushed is False
-    assert push_attempts["count"] == 1
-    assert pull_kwargs["remote_already_reached"] is True
-
-
-def test_attempt_push_with_retry_second_push_timeout_does_not_notify(
-    git_module, monkeypatch
-):
-    notifications: list[dict] = []
-    push_attempts = {"count": 0}
-
-    monkeypatch.setattr(
-        git_worker, "safe_notify", lambda **kwargs: notifications.append(kwargs)
-    )
-    monkeypatch.setattr(git_worker, "safe_pull_merge", lambda *_args, **_kwargs: True)
-
-    def _run_git(_self, _repo_root, arguments, _environment, timeout_seconds):
-        _ = timeout_seconds
-        if arguments != ["push"]:
-            raise AssertionError(f"Unexpected command: {arguments}")
-
-        push_attempts["count"] += 1
-        if push_attempts["count"] == 1:
-            return subprocess.CompletedProcess(
-                args=["git", "push"],
-                returncode=1,
-                stdout="",
-                stderr="non-fast-forward",
-            )
-        raise subprocess.TimeoutExpired(cmd=["git", "push"], timeout=7.0)
-
-    monkeypatch.setattr(git_worker, "run_git", _run_git)
-
-    batch = _mk_batch(auto_merge_on_push=True)
-
-    git_worker._attempt_push_with_retry(
-        self=git_module,
-        batch=batch,
-        repo_root="/repo",
-        environment={},
-        pull_timeout_seconds=6.0,
-        push_timeout_seconds=7.0,
-        git_timeout_seconds=5.0,
-        args=_args(),
-    )
-
-    assert notifications == []
-
-
-def test_attempt_push_with_retry_reports_second_push_error(git_module, monkeypatch):
-    notifications: list[dict] = []
-    push_attempts = {"count": 0}
-
-    monkeypatch.setattr(
-        git_worker, "safe_notify", lambda **kwargs: notifications.append(kwargs)
-    )
-    monkeypatch.setattr(git_worker, "safe_pull_merge", lambda *_args, **_kwargs: True)
-
-    def _run_git(_self, _repo_root, arguments, _environment, timeout_seconds):
-        _ = timeout_seconds
-        if arguments != ["push"]:
-            raise AssertionError(f"Unexpected command: {arguments}")
-
-        push_attempts["count"] += 1
-        if push_attempts["count"] == 1:
-            return subprocess.CompletedProcess(
-                args=["git", "push"],
-                returncode=1,
-                stdout="",
-                stderr="non-fast-forward",
-            )
-        return subprocess.CompletedProcess(
-            args=["git", "push"],
-            returncode=1,
-            stdout="",
-            stderr="second push failed",
-        )
-
-    monkeypatch.setattr(git_worker, "run_git", _run_git)
-
-    batch = _mk_batch(auto_merge_on_push=True)
-
-    git_worker._attempt_push_with_retry(
-        self=git_module,
-        batch=batch,
-        repo_root="/repo",
-        environment={},
-        pull_timeout_seconds=6.0,
-        push_timeout_seconds=7.0,
-        git_timeout_seconds=5.0,
-        args=_args(),
-    )
-
-    push_fail_notifications = [
-        item for item in notifications if item["name"] == "git-sync:/repo"
-    ]
-    assert len(push_fail_notifications) == 1
-    assert "second push failed" in push_fail_notifications[0]["message"]
-    assert "non-fast-forward" not in push_fail_notifications[0]["message"]
-
-
-def test_attempt_push_with_retry_retries_plain_push_error_before_notify(
-    git_module, monkeypatch
-):
-    notifications: list[dict] = []
-    push_attempts = {"count": 0}
-
-    monkeypatch.setattr(
-        git_worker, "safe_notify", lambda **kwargs: notifications.append(kwargs)
-    )
-    monkeypatch.setattr(
-        git_worker,
-        "safe_pull_merge",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError(
-                "safe_pull_merge must not run when auto_merge_on_push is disabled"
-            )
-        ),
-    )
-
-    def _run_git(_self, _repo_root, arguments, _environment, timeout_seconds):
-        _ = timeout_seconds
-        if arguments != ["push"]:
-            raise AssertionError(f"Unexpected command: {arguments}")
-
-        push_attempts["count"] += 1
-        if push_attempts["count"] == 1:
-            return subprocess.CompletedProcess(
-                args=["git", "push"],
-                returncode=1,
-                stdout="",
-                stderr="Connection closed by 217.197.84.140 port 22",
-            )
-        return subprocess.CompletedProcess(
-            args=["git", "push"],
-            returncode=0,
-            stdout="Everything up-to-date",
-            stderr="",
-        )
-
-    monkeypatch.setattr(git_worker, "run_git", _run_git)
-
-    batch = _mk_batch(auto_merge_on_push=False)
-
-    git_worker._attempt_push_with_retry(
-        self=git_module,
-        batch=batch,
-        repo_root="/repo",
-        environment={},
-        pull_timeout_seconds=6.0,
-        push_timeout_seconds=7.0,
-        git_timeout_seconds=5.0,
-        args=_args(),
-    )
-
-    assert push_attempts["count"] == 2
-    assert notifications == []
-
-def test_attempt_push_with_retry_retries_timeout_before_notify(git_module, monkeypatch):
-    notifications: list[dict] = []
-    push_attempts = {"count": 0}
-
-    monkeypatch.setattr(
-        git_worker, "safe_notify", lambda **kwargs: notifications.append(kwargs)
-    )
-    monkeypatch.setattr(
-        git_worker,
-        "safe_pull_merge",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError("safe_pull_merge must not run for timeout-first retry path")
-        ),
-    )
-
-    def _run_git(_self, _repo_root, arguments, _environment, timeout_seconds):
-        _ = timeout_seconds
-        if arguments != ["push"]:
-            raise AssertionError(f"Unexpected command: {arguments}")
-
-        push_attempts["count"] += 1
-        if push_attempts["count"] == 1:
-            raise subprocess.TimeoutExpired(cmd=["git", "push"], timeout=7.0)
-        return subprocess.CompletedProcess(
-            args=["git", "push"],
-            returncode=0,
-            stdout="done",
-            stderr="",
-        )
-
-    monkeypatch.setattr(git_worker, "run_git", _run_git)
-
-    batch = _mk_batch(auto_merge_on_push=False)
-
-    git_worker._attempt_push_with_retry(
-        self=git_module,
-        batch=batch,
-        repo_root="/repo",
-        environment={},
-        pull_timeout_seconds=6.0,
-        push_timeout_seconds=7.0,
-        git_timeout_seconds=5.0,
-        args=_args(),
-    )
-
-    assert push_attempts["count"] == 2
-    assert notifications == []

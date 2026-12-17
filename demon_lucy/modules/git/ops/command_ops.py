@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
+import sys
 import time
+from contextlib import suppress
 from typing import Callable, Optional, Protocol
 
 from demon_lucy.lib.logfmt import log_record
@@ -20,6 +23,24 @@ def failure_is_index_lock(error_text: str) -> bool:
     return "index.lock" in (error_text or "").lower()
 
 
+def _has_open_descriptor(target: os.stat_result) -> bool:
+    """Check processes visible in procfs only after an old index.lock blocks Git."""
+    if not sys.platform.startswith(("linux", "android")):
+        return False
+    # Processes may be inaccessible or exit and close descriptors mid-scan.
+    # Retain age-based recovery when procfs itself is unavailable.
+    with suppress(OSError), os.scandir("/proc") as processes:
+        for process in processes:
+            if not process.name.isdecimal():
+                continue
+            with suppress(OSError), os.scandir(process.path + "/fd") as descriptors:
+                for descriptor in descriptors:
+                    with suppress(OSError):
+                        if os.path.samestat(target, descriptor.stat()):
+                            return True
+    return False
+
+
 def clear_stale_index_lock(
     repo_root: str,
     *,
@@ -31,18 +52,30 @@ def clear_stale_index_lock(
         return False
 
     try:
-        lock_mtime_seconds = os.path.getmtime(lock_path)
+        candidate = os.lstat(lock_path)
     except FileNotFoundError:
         return False
     except OSError:
         logger.exception(log_record("git.index_lock_inspect_failed", repo=repo_root))
         return False
 
-    lock_age_seconds = max(0.0, time.time() - lock_mtime_seconds)
-    if lock_age_seconds < min_stale_age_seconds:
+    lock_age_seconds = max(0.0, time.time() - candidate.st_mtime)
+    if (
+        lock_age_seconds < min_stale_age_seconds
+        or not stat.S_ISREG(candidate.st_mode)
+        or _has_open_descriptor(candidate)
+    ):
         return False
 
     try:
+        # Another Git may have refreshed or replaced it during inspection.
+        current = os.lstat(lock_path)
+        if (
+            not os.path.samestat(candidate, current)
+            or candidate.st_mtime_ns != current.st_mtime_ns
+            or candidate.st_ctime_ns != current.st_ctime_ns
+        ):
+            return False
         os.remove(lock_path)
     except FileNotFoundError:
         return False

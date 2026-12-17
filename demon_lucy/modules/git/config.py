@@ -11,7 +11,7 @@ GIT_TEMPLATE: Template = [
         name="git-commit-message",
         value_type=str,
         default="Auto-commit",
-        description="Base text for automatic commit messages. Example: --git-commit-message \"Notes update\".",
+        description='Base text for automatic commit messages. Example: --git-commit-message "Notes update".',
     ),
     KnownArg(
         name="git-commit-message-timestamp",
@@ -104,8 +104,20 @@ GIT_TEMPLATE: Template = [
     KnownArg(
         name="git-push-timeout-seconds",
         value_type=float,
-        default=20.0,
-        description="Timeout (seconds) for git push.",
+        default=3600.0,
+        description="Hard limit in seconds for git push. By default Lucy also detects stalled transfers. An explicit timeout selects a fixed limit.",
+    ),
+    KnownArg(
+        name="git-pack-threads",
+        value_type=int,
+        default=2,
+        description="Threads for delta compression during a push. Use 0 to let Git choose.",
+    ),
+    KnownArg(
+        name="git-push-nice",
+        value_type=int,
+        default=10,
+        description="Lower CPU priority of git push on Linux and Android (0 to 19). Use 0 to keep the current priority.",
     ),
     KnownArg(
         name="git-sync-retry-window-seconds",
