@@ -114,6 +114,13 @@ class Renamer(AbstractModule):
             default="md",
             description="Extension used for automatic note names. Examples: --rename-auto-format md; --rename-auto-format txt.",
         ),
+        KnownArg(
+            name="rename-auto-exclude-names",
+            value_type=str,
+            default=["fp-lib-table", "sym-lib-table"],
+            startup_only=True,
+            description="Skip exact filenames during automatic renaming. Set this list in the config or CLI. Use the flag alone to clear it.",
+        ),
     ]
 
     def _is_auto_source_name(self, path: str) -> bool:
@@ -310,6 +317,20 @@ class Renamer(AbstractModule):
             )
             return None
         if auto and renamed is None:
+            if (
+                os.path.basename(ctx.path)
+                in ctx.args.require("rename-auto-exclude-names").value
+            ):
+                logger.info(
+                    log_record(
+                        "renamer.skip",
+                        id=ctx.event_id,
+                        reason="excluded_name",
+                        path=ctx.path,
+                        event="created",
+                    )
+                )
+                return None
             renamed = self._apply_auto_on_create(
                 path=ctx.path,
                 enabled=auto,

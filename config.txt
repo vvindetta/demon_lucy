@@ -62,6 +62,9 @@
 # --rename-auto
 # Set the output extension. Default: Markdown (`md`).
 # --rename-auto-format md
+# Skip exact filenames during automatic renaming. The defaults protect KiCad
+# library tables. Supply a replacement list or use the flag alone to clear it.
+# --rename-auto-exclude-names fp-lib-table sym-lib-table
 
 
 # --- archive ---

@@ -109,6 +109,7 @@ python3 main_oneshot.py --workspace-init ~/Notes
 | `--rename` | `str` | Rename the current file in its folder. Supply only the filename, e.g. `--rename "Daily plan.md"`. |
 | `--rename-auto` | `bool` | On creation, add an extension to extensionless files; date one-letter filenames that already have an extension. |
 | `--rename-auto-format` | `str` | Extension for automatic renaming. Default: `md`. |
+| `--rename-auto-exclude-names` | `str[]` | Skip exact filenames in `--rename-auto`. Defaults to `fp-lib-table sym-lib-table`. Set in config or CLI to replace the list. Use the flag alone to clear it. |
 
 ## New
 

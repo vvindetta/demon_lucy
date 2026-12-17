@@ -28,6 +28,58 @@ def test_rename_auto_format_defaults_to_markdown():
     assert parsed.require("rename-auto-format").value == "md"
 
 
+@pytest.mark.parametrize(
+    ("setting", "name", "content", "expected"),
+    [
+        ("", "fp-lib-table", "(fp_lib_table)\n", "fp-lib-table"),
+        ("", "sym-lib-table", "", "sym-lib-table"),
+        ("", "fp-lib-table-copy", "", "fp-lib-table-copy.md"),
+        ("", "fp-lib-table", "--rename-auto-exclude-names\n", "fp-lib-table"),
+        ("", "sym-lib-table", "--rename manual.md\n", "manual.md"),
+        ("--rename-auto-exclude-names custom", "fp-lib-table", "", "fp-lib-table.md"),
+        ("--rename-auto-exclude-names", "sym-lib-table", "", "sym-lib-table.md"),
+        ('--rename-auto-exclude-names x.txt "my file"', "my file", "text", "my file"),
+        ('--rename-auto-exclude-names x.txt "my file"', "x.txt", "text", "x.txt"),
+    ],
+    ids=[
+        "kicad-footprints",
+        "empty-kicad-symbols",
+        "exact-name",
+        "config-only",
+        "manual-rename",
+        "replace-list",
+        "clear-list",
+        "quoted-name",
+        "one-letter",
+    ],
+)
+def test_rename_auto_exclusions_from_config(
+    tmp_path: Path, setting: str, name: str, content: str, expected: str, caplog
+) -> None:
+    root = tmp_path / "watched"
+    project = root / "project"
+    project.mkdir(parents=True)
+    config = tmp_path / "test.cfg"
+    config.write_text(
+        f'--sys-watch-paths "{root}"\n--sys-notification-provider disable\n'
+        f"--rename-auto\n{setting}\n"
+    )
+    args = _parse_config_args(
+        str(config),
+        DEMON_LUCY_STARTUP_TEMPLATE,
+        deferred_template=DEMON_LUCY_DEFERRED_TEMPLATE,
+    )
+    manager = ModuleManager([Renamer()], args)
+    source = project / name
+    source.write_text(content, encoding="utf-8")
+    with caplog.at_level("INFO"):
+        manager.run(str(source), FileCreatedEvent(str(source)), event_id="evt-exclude")
+
+    assert list(project.iterdir()) == [project / expected]
+    assert (project / expected).read_text(encoding="utf-8") == content
+    assert ("reason=excluded_name" in caplog.text) == (name == expected)
+
+
 def test_modified_returns_context_with_renamed_path(tmp_path: Path) -> None:
     old_path = tmp_path / "old.md"
     new_path = tmp_path / "new.md"
