@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import os
 import socket
 from datetime import datetime
@@ -75,9 +76,150 @@ def test_apply_manual_rename_behaviour(
         assert old_path.exists()
 
 
-def test_apply_auto_on_create_renames_any_one_letter_file_with_default_format(
+@pytest.mark.parametrize(
+    ("name", "content", "reason"),
+    [
+        ("data_0", b"SQLite format 3\x00", "binary_content"),
+        ("f.png", b"\x89PNG\r\n\x1a\n", "invalid_encoding"),
+        ("cache", b"header\x01payload", "binary_content"),
+        ("index", b"a" * 65536 + b"\0", "binary_content"),
+        ("partial", b"text\xf0\x9f", "invalid_encoding"),
+        ("partial16", codecs.BOM_UTF16_LE + b"\x00\xd8", "invalid_encoding"),
+        ("partial32", codecs.BOM_UTF32_BE + b"\x00\x00\x01", "invalid_encoding"),
+        (
+            "control16",
+            codecs.BOM_UTF16_BE + "a\0b".encode("utf-16-be"),
+            "binary_content",
+        ),
+        (
+            "control32",
+            codecs.BOM_UTF32_LE + "a\x01b".encode("utf-32-le"),
+            "binary_content",
+        ),
+        ("unmarked16", "draft".encode("utf-16-le"), "binary_content"),
+        ("unmarked32", "draft".encode("utf-32-be"), "binary_content"),
+    ],
+    ids=[
+        "nul",
+        "one-letter-png",
+        "control",
+        "late-nul",
+        "truncated-utf8",
+        "unpaired-surrogate",
+        "truncated-utf32",
+        "nul-utf16",
+        "control-utf32",
+        "no-bom-utf16",
+        "no-bom-utf32",
+    ],
+)
+def test_rename_auto_skips_non_text_without_notifying(
+    tmp_path: Path, name: str, content: bytes, reason: str, caplog, monkeypatch
+) -> None:
+    source = tmp_path / name
+    source.write_bytes(content)
+    module = Renamer()
+    ctx = make_context(
+        str(source),
+        [*DEMON_LUCY_STARTUP_TEMPLATE, *module.template],
+        {"sys-watch-paths": [str(tmp_path)], "rename-auto": True},
+        event=FileCreatedEvent(str(source)),
+    )
+    monkeypatch.setattr(
+        renamer_mod, "safe_notify", lambda *a, **kw: pytest.fail("unexpected popup")
+    )
+    with caplog.at_level("INFO"):
+        result = module.created(
+            ctx, System(global_template=module.template, modules=[module])
+        )
+
+    assert result is None
+    assert list(tmp_path.iterdir()) == [source]
+    assert source.read_bytes() == content
+    assert "renamer.skip" in caplog.text
+    assert f"reason={reason}" in caplog.text
+    assert f"id={ctx.event_id}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("marker", "encoding", "padding"),
+    [
+        (b"", "utf-8", 65535),
+        (codecs.BOM_UTF8, "utf-8", 65532),
+        (codecs.BOM_UTF16_LE, "utf-16-le", 32766),
+        (codecs.BOM_UTF16_BE, "utf-16-be", 32766),
+        (codecs.BOM_UTF32_LE, "utf-32-le", 16383),
+        (codecs.BOM_UTF32_BE, "utf-32-be", 16383),
+    ],
+)
+def test_rename_auto_preserves_unicode_across_chunks(
+    tmp_path: Path, marker: bytes, encoding: str, padding: int
+) -> None:
+    source = tmp_path / "заметка"
+    # Split the UTF-8 sequence or UTF-16 surrogate pair across two reads.
+    content = marker + ("a" * padding + "🌍\r\n\tПривет\n").encode(encoding)
+    source.write_bytes(content)
+
+    result = Renamer()._apply_auto_on_create(
+        path=str(source), enabled=True, extension="md"
+    )
+
+    assert result is not None
+    assert source.with_suffix(".md").read_bytes() == content
+
+
+def test_renamer_only_reads_nonempty_auto_candidates(
     tmp_path: Path, monkeypatch
-):
+) -> None:
+    monkeypatch.setattr(
+        renamer_mod,
+        "open_file_no_follow",
+        lambda *a, **kw: pytest.fail("unexpected read"),
+    )
+    module = Renamer()
+    empty = tmp_path / "draft"
+    empty.touch()
+    module._apply_auto_on_create(path=str(empty), enabled=True, extension="md")
+    assert empty.with_suffix(".md").read_bytes() == b""
+
+    image = tmp_path / "image.png"
+    image.write_bytes(b"\x89PNG")
+    assert (
+        module._apply_auto_on_create(path=str(image), enabled=True, extension="md")
+        is None
+    )
+    module._apply_manual(path=str(image), new_name="picture.png")
+    assert (tmp_path / "picture.png").read_bytes() == b"\x89PNG"
+
+
+@pytest.mark.parametrize("replace", [False, True], ids=["unreadable", "replaced"])
+def test_rename_auto_skips_unreadable_or_replaced_source(
+    tmp_path: Path, monkeypatch, replace: bool, caplog
+) -> None:
+    source = tmp_path / "draft"
+    source.write_bytes(b"text")
+    original_open = renamer_mod.open_file_no_follow
+
+    def open_source(*args, **kwargs):
+        if not replace:
+            raise PermissionError()
+        fd = original_open(*args, **kwargs)
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"\x00bin")
+        replacement.replace(source)
+        return fd
+
+    monkeypatch.setattr(renamer_mod, "open_file_no_follow", open_source)
+    with caplog.at_level("INFO"):
+        result = Renamer()._apply_auto_on_create(
+            path=str(source), enabled=True, extension="md"
+        )
+    assert result is None
+    assert source.read_bytes() == (b"\x00bin" if replace else b"text")
+    assert ("reason=file_changed" if replace else "reason=unreadable") in caplog.text
+
+
+def test_apply_auto_on_create_renames_one_letter_text_file(tmp_path: Path, monkeypatch):
     class _FakeDatetime:
         @classmethod
         def now(cls):
@@ -148,7 +290,7 @@ def test_apply_auto_on_create_rejects_filename_format(tmp_path: Path, monkeypatc
     assert not (tmp_path / "2026-04-21.md").exists()
 
 
-def test_apply_auto_on_create_adds_default_extension_to_any_extensionless_file(
+def test_apply_auto_on_create_adds_default_extension_to_extensionless_text_file(
     tmp_path: Path, monkeypatch
 ):
     class _FakeDatetime:
